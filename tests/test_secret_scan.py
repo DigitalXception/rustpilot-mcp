@@ -12,6 +12,7 @@ SCANNER = Path(__file__).resolve().parents[1] / "scripts" / "secret_scan.py"
 CLEAN_TEXT = "Stage 0 notes for " + "task-" + "1.\n"
 SYNTHETIC_API_MARKER = "sk" + "-" + "stage-zero-synthetic"
 SYNTHETIC_TUNNEL_MARKER = "tunnel" + "_" + "stage-zero-synthetic"
+SYNTHETIC_LOGIN = "scan-fixture-42"
 
 
 class SecretScanTests(unittest.TestCase):
@@ -56,6 +57,7 @@ class SecretScanTests(unittest.TestCase):
         self.assertIn(f"FAIL: {reason}", result.stdout)
         self.assertNotIn(SYNTHETIC_API_MARKER, result.stdout)
         self.assertNotIn(SYNTHETIC_TUNNEL_MARKER, result.stdout)
+        self.assertNotIn(SYNTHETIC_LOGIN, result.stdout)
 
     def test_accepts_clean_text_with_task_id(self):
         result = self.scan()
@@ -73,6 +75,38 @@ class SecretScanTests(unittest.TestCase):
         self.notes.write_text(f"Example: {SYNTHETIC_TUNNEL_MARKER}\n", encoding="utf-8")
 
         self.assert_scan_fails("marker in working tree")
+
+    def test_rejects_literal_profile_paths_without_echoing_login(self):
+        for root in (
+            "C:\\Users\\", "d:/USERS/", r"E:\\Users\\", "F:\\Users/",
+            r"G:\/Users\/", r"H:\\\\Users\\\\", "I:\\Documents and Settings\\",
+            "/Users/", "/home/", "/mnt/c/Users/", "/c/Users/", "/cygdrive/c/Users/",
+        ):
+            with self.subTest(root=root):
+                self.notes.write_text(f'profile="{root}{SYNTHETIC_LOGIN}"\n', encoding="utf-8")
+                self.assert_scan_fails("marker in working tree")
+
+    def test_rejects_staged_utf16_profile_across_chunk_boundary(self):
+        # Start the path just before the scanner's 128 KiB read boundary.
+        prefix = " " * (64 * 1024 - 4)
+        self.notes.write_text(prefix + "C:\\Users\\" + SYNTHETIC_LOGIN + "\\notes", encoding="utf-16")
+        self.git("add", "--", self.notes.name)
+        self.notes.write_text(CLEAN_TEXT, encoding="utf-8")
+
+        self.assert_scan_fails("marker in index")
+
+    def test_accepts_symbolic_profiles_and_non_root_paths(self):
+        self.notes.write_text(
+            r"%USERPROFILE%\repo $HOME/repo ~/repo C:\Users\<user>\repo "
+            r"C:\Users\%USERNAME%\repo C:\Users\$env:USERNAME\repo "
+            "/home/${USER}/repo /Users/[redacted]/repo /Users/{name}/repo "
+            "docs/Users/guide https://example.invalid/home/guide\n",
+            encoding="utf-8",
+        )
+        self.git("add", "--", self.notes.name)
+
+        result = self.scan()
+        self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_rejects_hardlinked_tracked_working_copy(self):
         with tempfile.TemporaryDirectory(prefix="secret-scan-link-source-") as other:

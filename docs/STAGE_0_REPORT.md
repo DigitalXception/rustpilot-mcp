@@ -58,4 +58,4 @@ The scan checks staged blobs and tracked working copies; it does not certify unt
 
 ## Before Stage 1
 
-Run `/reload`, or restart Pi in `<USERPROFILE>\rustpilot-mcp` and start a fresh `/new` session. Approve this project's Pi settings if prompted, then paste the Stage 1 prompt. Do not start Stage 2 until Stage 1 verification passes.
+Run `/reload`, or restart Pi in the repository root and start a fresh `/new` session. Approve this project's Pi settings if prompted, then paste the Stage 1 prompt. Do not start Stage 2 until Stage 1 verification passes.

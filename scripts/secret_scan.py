@@ -14,6 +14,13 @@ MARKERS = re.compile(
     rb"(?<![A-Za-z0-9_])(?:" rb"sk" rb"-|tunnel" rb"_)"
     rb"|(?i:BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE " rb"KEY|vault[.]enc|key[.]enc)"
     rb"|CONTROL_PLANE_" rb"API_KEY"
+    # Windows (including escaped separators), macOS, Linux and mounted drives.
+    # Match just the start of a literal login, not <user>, %USERNAME%, $USER,
+    # etc. Keep matches bounded by OVERLAP even for long profile names.
+    rb"|(?:"
+    rb"(?i:[a-z]:[\\/]{1,8}(?:Users|Documents and Settings))"
+    rb"|(?<![\w./\\-])[\\/]{1,8}(?:Users|home|(?i:(?:(?:mnt|cygdrive)/)?[a-z]/Users))"
+    rb")[\\/]{1,8}[.]?[\w@\x80-\xff-]"
 )
 CHUNK = 128 * 1024
 OVERLAP = 256
