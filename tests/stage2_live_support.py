@@ -3,7 +3,7 @@
 import base64
 import ctypes
 from ctypes import wintypes
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 import json
 import os
 from pathlib import Path
@@ -13,6 +13,7 @@ import subprocess
 import sys
 from threading import Event, Thread
 import time
+import unittest
 
 from test_stage1_desktop_touch import ROOT, SYSTEM32, WM_CLOSE, WM_GETTEXT, user32, window_pid
 
@@ -102,6 +103,18 @@ def child_env(data_path):
     return env
 
 
+def run_stage1(suite):
+    # Keep the seven cases alive after unittest clears its suite. Only a
+    # complete, ordered run may produce the numeric stdout receipt.
+    cases = list(suite)
+    with redirect_stdout(sys.stderr):
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if (result.testsRun != 7 or not result.wasSuccessful() or result.skipped or result.expectedFailures
+            or any(not case._testMethodName.startswith(f'test_T{i}_') for i, case in enumerate(cases, 1))):
+        raise SystemExit(1)
+    print(json.dumps([[case.client.sequence, case.client.response_sizes] for case in cases]))
+
+
 class WireMeter:
     """Only numbers and harness-selected operation labels, never response content."""
 
@@ -110,8 +123,29 @@ class WireMeter:
         self.received = self.text_chars = self.responses = 0
         self.steady = False
 
-    def count(self, raw, encoded=0):
-        if len(raw) > 8000 and self.label != 'T14':
+    def stage1(self, raw):
+        # Every non-notification request must have exactly one response.
+        # T1 may paginate; T5 only initializes; T7 is a local scan.
+        invalid = 'Missing or invalid Stage 1 response measurements'
+        try:
+            rows = strict_json(raw)
+        except (ValueError, RecursionError):
+            raise AuditFailure(invalid) from None
+        require(type(rows) is list and len(rows) == 7, invalid)
+        for i, (row, expected) in enumerate(zip(rows, (2, 2, 2, 2, 1, 3, 0)), 1):
+            require(type(row) is list and len(row) == 2, invalid)
+            count, sizes = row
+            require(type(count) is int and (count >= expected if i == 1 else count == expected)
+                    and type(sizes) is list and len(sizes) == count
+                    and all(type(size) is int and size > 0 for size in sizes), invalid)
+        for i, (count, sizes) in enumerate(rows, 1):
+            print(f'T14 T{i} responses={count} over_8000={sum(n > 8000 for n in sizes)}', flush=True)
+            for j, size in enumerate(sizes, 1):
+                flag = ' FLAG: MCP response exceeds 8000 bytes' if size > 8000 else ''
+                print(f'T14 T{i} response={j} wire_B={size}{flag}', flush=True)
+
+    def count(self, raw, encoded=0, *, local=False):
+        if len(raw) > 8000 and not local:
             print(f'FLAG: MCP response exceeds 8000 bytes: {len(raw)} B', flush=True)
         self.received += len(raw)
         chars = len(raw.decode('utf-8', errors='replace')) - encoded

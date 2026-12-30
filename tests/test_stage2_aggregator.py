@@ -880,12 +880,10 @@ class Live(unittest.TestCase):
         with self.subtests_environment() as env:
             scan = self.local_check([sys.executable, 'scripts/secret_scan.py'], env, 30)
             require(scan == 0, 'Repository secret scan failed')
-            # The explicit pattern prevents recursion; count and skip checks make
-            # skipped Helium or accidentally undiscovered Stage 1 tests fatal.
             script = ('import sys, unittest\n'
-                      's = unittest.defaultTestLoader.discover("tests", pattern="test_stage1_desktop_touch.py")\n'
-                      'r = unittest.TextTestRunner(verbosity=2).run(s)\n'
-                      'sys.exit(not (r.testsRun == 7 and r.wasSuccessful() and not r.skipped))\n')
+                      'sys.path.insert(0, "tests")\n'
+                      'from stage2_live_support import run_stage1\n'
+                      'run_stage1(unittest.defaultTestLoader.loadTestsFromName("test_stage1_desktop_touch.Live"))\n')
             env['RUSTPILOT_STAGE1_LIVE'] = '1'
             # An exclusive lab only: no public/tunnel process and no Stage 2
             # aggregator is running now. The old Stage 1 transport is not Stage 2 evidence.
@@ -893,7 +891,7 @@ class Live(unittest.TestCase):
                       '-File', 'scripts/start_desktop_touch.ps1', '-Stage1LabOnly', '-Action']
             require(self.local_check([*runner, 'Start'], env, 620) == 0, 'Stage 1 lab runner did not start')
             try:
-                regression = self.local_check([sys.executable, '-c', script], env, 180)
+                regression = self.local_check([sys.executable, '-c', script], env, 180, stage1=True)
             finally:
                 require(self.local_check([*runner, 'Stop'], env, 45) == 0, 'Stage 1 lab runner did not stop')
             require(regression == 0, 'Full live Stage 1 regression did not pass seven tests with zero skips')
@@ -910,12 +908,14 @@ class Live(unittest.TestCase):
             yield child_env(Path(value) / 'state.json')
         require(not Path(value).exists(), 'Stage 1 temporary directory was not removed')
 
-    def local_check(self, command, env, timeout):
+    def local_check(self, command, env, timeout, *, stage1=False):
         result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, timeout=timeout,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
         for stream in (result.stdout, result.stderr):
-            self.meter.count(stream)  # Local process output, not MCP traffic, for T14.
+            self.meter.count(stream, local=True)
             require(not any(value in stream for value in SECRET_BYTES), 'Plaintext canary in regression output')
+        if stage1 and result.returncode == 0:
+            self.meter.stage1(result.stdout)
         return result.returncode
 
     def assert_no_repo_state(self):

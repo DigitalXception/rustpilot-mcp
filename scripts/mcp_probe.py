@@ -14,6 +14,7 @@ class Client:
         self.headers = {'Accept': 'application/json, text/event-stream',
                         'Content-Type': 'application/json'}
         self.sequence = self.size = self.chars = 0
+        self.response_sizes = []
 
     def request(self, method, params, *, notification=False):
         message = {'jsonrpc': '2.0', 'method': method, 'params': params}
@@ -35,7 +36,9 @@ class Client:
                 if kind == 'text/event-stream':
                     reply = self._event(response)
                 elif kind == 'application/json':
-                    reply = json.loads(self._count(response.read()))
+                    raw = response.read()
+                    self._response(len(raw))
+                    reply = json.loads(self._count(raw))
                 else:
                     raise RuntimeError('Unexpected MCP media type')
                 if reply.get('jsonrpc') != '2.0' or reply.get('id') != self.sequence or 'error' in reply:
@@ -50,18 +53,29 @@ class Client:
         self.chars += len(text)
         return text
 
+    def _response(self, size):
+        # _count also sees local helper output and individual SSE lines.
+        # Neither is an MCP response boundary.
+        self.response_sizes.append(size)
+        if size > 8000:
+            print(f'FLAG: MCP response exceeds 8000 bytes: {size} B', flush=True)
+
     def _event(self, response):
         data = []
+        size = 0
         for raw in response:
+            size += len(raw)
             line = self._count(raw).rstrip('\r\n')
             if line.startswith('data:'):
                 data.append(line[5:].removeprefix(' '))
-            elif not line and data:
+            elif not line:
+                event_size, size = size, 0
                 body = '\n'.join(data)
                 data.clear()
                 if body:
                     event = json.loads(body)
                     if event.get('id') == self.sequence:
+                        self._response(event_size)
                         return event
         raise RuntimeError('Missing MCP response event')
 
