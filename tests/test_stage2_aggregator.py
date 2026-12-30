@@ -215,6 +215,8 @@ def assert_observation(result, hwnd, title):
             'Observation lacked the owned scratch HWND or title')
     require(SCRATCH_BUTTON in observed and SCRATCH_LABEL in observed,
             'Observation lacked the live scratch UIA button or label')
+    require(any(item.get('provenance') == {'engine': 'rust-uia', 'fresh': True} for item in objects(result)),
+            'Observation lacked fresh Rust UIA provenance')
     require(not any(item.get('ok') is False or item.get('ocrFallbackFired')
                     or item.get('uiaError') for item in objects(result)), 'Observation reported a UIA failure')
 
@@ -275,13 +277,11 @@ class Live(unittest.TestCase):
     # Zero-pad T8/T9 method names so the regression and cleanup check is last.
     passed = set()
     directories = set()
-    upstream_verified = False
 
     @classmethod
     def setUpClass(cls):
         cls.passed = set()
         cls.directories = set()
-        cls.upstream_verified = False
 
     def run(self, result=None):
         if os.environ.get('RUSTPILOT_STAGE2_LIVE') != '1':
@@ -319,13 +319,8 @@ class Live(unittest.TestCase):
         self.enterContext(env_value('RUSTPILOT_VAULT_PATH', self.path))
         if self._testMethodName.startswith('test_T14'):
             return
-        if not type(self).upstream_verified:
-            result = subprocess.run([POWERSHELL, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                                     '-File', 'scripts/start_desktop_touch.ps1', '-Action', 'Verify'],
-                                    cwd=ROOT, env=child_env(self.path), capture_output=True, timeout=30,
-                                    creationflags=subprocess.CREATE_NO_WINDOW)
-            require(result.returncode == 0, 'Start the owned Stage 1 desktop-touch runner before the live gate')
-            type(self).upstream_verified = True
+        require(bool(os.environ.get('RUSTPILOT_DESKTOP_TOUCH_RELEASE')),
+                'Configure the reviewed 2.4.6 release directory, not the retired Stage 1 TCP runner')
         self.mcp = Stdio(self.path, self)
         self.addCleanup(self.cleanup_session)
         self.mcp.initialize()
@@ -751,7 +746,8 @@ class Live(unittest.TestCase):
             else:
                 require(batch_order < enter_order, 'A scoped screenshot batch completed after blind entry')
                 assert_batch(payload(batch), valid, hwnd, title)
-                require(self.dispatch_count(active=True) == calibrated + 2, 'Allowed racing batch did not dispatch exactly once')
+                require(self.dispatch_count(active=True) == calibrated + 3,
+                        'Allowed racing batch did not dispatch one focus plus one native read')
             self.call('blind_mode_exit', clear_clipboard=True)
             self.assert_clipboard_empty()
 
@@ -862,6 +858,8 @@ class Live(unittest.TestCase):
                       f'{self.received - size} received B, ~{math.ceil((self.chars - chars) / 4)} tokens', flush=True)
 
     def test_T14_regression_and_cleanup(self):
+        require(type(self).passed == {'T8', 'T9', 'T10', 'T11', 'T12', 'T13'},
+                'T14 requires T8–T13 to pass in the same live invocation with zero skips')
         with self.subtests_environment() as env:
             scan = self.local_check([sys.executable, 'scripts/secret_scan.py'], env, 30)
             require(scan == 0, 'Repository secret scan failed')
@@ -872,7 +870,15 @@ class Live(unittest.TestCase):
                       'r = unittest.TextTestRunner(verbosity=2).run(s)\n'
                       'sys.exit(not (r.testsRun == 7 and r.wasSuccessful() and not r.skipped))\n')
             env['RUSTPILOT_STAGE1_LIVE'] = '1'
-            regression = self.local_check([sys.executable, '-c', script], env, 180)
+            # An exclusive lab only: no public/tunnel process and no Stage 2
+            # aggregator is running now. The old Stage 1 transport is not Stage 2 evidence.
+            runner = [POWERSHELL, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                      '-File', 'scripts/start_desktop_touch.ps1', '-Stage1LabOnly', '-Action']
+            require(self.local_check([*runner, 'Start'], env, 620) == 0, 'Stage 1 lab runner did not start')
+            try:
+                regression = self.local_check([sys.executable, '-c', script], env, 180)
+            finally:
+                require(self.local_check([*runner, 'Stop'], env, 45) == 0, 'Stage 1 lab runner did not stop')
             require(regression == 0, 'Full live Stage 1 regression did not pass seven tests with zero skips')
             print('T14 Stage 1: 7 passed, 0 failures, 0 skips; T5 PASS_RUST_UIA', flush=True)
         require(not any(path.exists() for path in type(self).directories if path != self.directory),
@@ -880,8 +886,6 @@ class Live(unittest.TestCase):
         require(not any(self.directory.iterdir()), 'T14 left files in its temporary directory')
         self.assert_no_repo_state()
         print('T14 cleanup: prior temporary directories removed, no repository vault data, secret scan passed', flush=True)
-        require(type(self).passed == {'T8', 'T9', 'T10', 'T11', 'T12', 'T13'},
-                'T14 requires T8–T13 to pass in the same live invocation with zero skips')
 
     @contextmanager
     def subtests_environment(self):

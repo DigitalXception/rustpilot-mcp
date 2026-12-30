@@ -127,11 +127,11 @@ class Live(unittest.TestCase):
     def setUpClass(cls):
         try:
             subprocess.run([POWERSHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass',
-                            '-File', 'scripts/start_desktop_touch.ps1', '-Action', 'Verify'],
+                            '-File', 'scripts/start_desktop_touch.ps1', '-Action', 'Verify', '-Stage1LabOnly'],
                            cwd=ROOT, check=True, timeout=30, capture_output=True)
         except (OSError, subprocess.SubprocessError):
             raise AssertionError('Stage 1 requires the owned desktop-touch runner; '
-                                 'start scripts/start_desktop_touch.ps1 and verify it before running live checks') from None
+                                 'start scripts/start_desktop_touch.ps1 -Stage1LabOnly before running live checks') from None
 
     def setUp(self):
         self.client = Client()

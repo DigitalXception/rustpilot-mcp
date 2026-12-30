@@ -1,17 +1,18 @@
 # rustpilot-mcp
 
-Stage 0 scaffold for a Windows accessibility MCP aggregator. No MCP service, vault, tunnel, or elevation changes are deployed by this repository yet.
+Windows accessibility MCP aggregator. Stage 2 is on HOLD; no tunnel or elevation setup is deployed by this repository.
 
 - [Architecture and acceptance gates](docs/ARCHITECTURE.md)
 - [Stage status](docs/STAGE_STATUS.md)
+- [Supported Windows transport and privacy boundary](docs/STAGE_2_BOUNDARY.md)
 - [Stage 0 setup report](docs/STAGE_0_REPORT.md)
 - [Agent and public-repository rules](AGENTS.md)
 
-Run `python -m unittest discover -s tests` to verify the repository's secret guard. Ordinary discovery skips the interactive Stage 1 checks. After staging changes, run `python scripts/secret_scan.py` before committing or pushing.
+Run `python -m unittest discover -s tests` after installing the project to verify the secret guard and inert regressions. Ordinary discovery skips live desktop and clipboard checks. After staging changes, run `python scripts/secret_scan.py` before committing or pushing.
 
 ## Stage 1 live gate (Windows)
 
-Use an unlocked, credential-free Windows test desktop. Close signed-in browser windows and apps displaying sensitive data before running the live tests. If testing Helium, use a clean test profile with no accounts or saved credentials. From the repository root in PowerShell, start the local runner with `./scripts/start_desktop_touch.ps1`, then run:
+Use an exclusive, unlocked, credential-free Windows test desktop with no tunnel or aggregator running. The old raw HTTP listener is for this lab only, not the supported deployment. If testing Helium, use a clean test profile with no accounts or saved credentials. From the repository root in PowerShell, start the local runner with `./scripts/start_desktop_touch.ps1 -Stage1LabOnly`, then run:
 
 ```powershell
 . ./scripts/resolve_python.ps1

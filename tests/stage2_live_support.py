@@ -92,7 +92,8 @@ def child_env(data_path):
     # Don't inherit arbitrary configuration, credentials, Python hooks, or a caller's vault path.
     allowed = {'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATH', 'PATHEXT',
                'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)',
-               'PROGRAMDATA', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE'}
+               'PROGRAMDATA', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
+               'RUSTPILOT_DESKTOP_TOUCH_RELEASE'}
     env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
     env.update(RUSTPILOT_VAULT_PATH=str(data_path), PYTHONDONTWRITEBYTECODE='1',
                PYTHONPATH=str(ROOT / 'src'), PYTHONUTF8='1', APPDATA=str(data_path.parent / 'roaming'),

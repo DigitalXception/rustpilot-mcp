@@ -14,19 +14,19 @@
 - Verified two consecutive starts (reuse), two consecutive stops (second already stopped), and a fresh restart with MCP readiness. In a separate check, `start_desktop_touch.ps1 -Action Verify` exited `0` while the owned loopback runner was up and `1` when stopped. The final shutdown left no TCP listener on port `23847`. No tunnel was used.
 - The default `python scripts/mcp_probe.py` matched the reviewed 32-tool manifest without writing it: SHA-256 `baad69c97dc87e4ba84afc4f823700b2421e73a99b56808dd5499583a283a8a9` and UTC mtime `2026-12-30T08:43:46.8260206Z` were unchanged.
 
-## Reproduce
+## Reproduce (isolated legacy lab only)
 
-Run from the repository root in an interactive Windows PowerShell session. Use an unlocked, credential-free test desktop; close personal or signed-in browser windows and other sensitive apps. Do not interact with the desktop during the scratch tests. The launcher installs the pinned npm package with `npm ci --ignore-scripts --no-audit --no-fund` if needed. On fresh startup the probe compares discovery against the checked-in manifest without rewriting it. To intentionally regenerate the manifest, run `python scripts/mcp_probe.py --refresh-manifest` against the running server and review the resulting changes separately.
+Do not run this raw listener in the [supported Stage 2 topology](STAGE_2_BOUNDARY.md). Use an exclusive, untunneled host with no aggregator running. Run from the repository root in an interactive Windows PowerShell session. Use an unlocked, credential-free test desktop; close personal or signed-in browser windows and other sensitive apps. Do not interact with the desktop during the scratch tests. The launcher installs the pinned npm package with `npm ci --ignore-scripts --no-audit --no-fund` if needed. On fresh startup the probe compares discovery against the checked-in manifest without rewriting it. To intentionally regenerate the manifest, run `python scripts/mcp_probe.py --refresh-manifest` against the running server and review the resulting changes separately.
 
 ```powershell
 .\scripts\check_prereqs.ps1
-.\scripts\start_desktop_touch.ps1
-.\scripts\start_desktop_touch.ps1
+.\scripts\start_desktop_touch.ps1 -Stage1LabOnly
+.\scripts\start_desktop_touch.ps1 -Stage1LabOnly
 Get-NetTCPConnection -State Listen -LocalPort 23847 | Select-Object LocalAddress, LocalPort
 .\scripts\stop_desktop_touch.ps1
 .\scripts\stop_desktop_touch.ps1
-.\scripts\start_desktop_touch.ps1
-powershell.exe -NoProfile -NonInteractive -File .\scripts\start_desktop_touch.ps1 -Action Verify # exit 0
+.\scripts\start_desktop_touch.ps1 -Stage1LabOnly
+powershell.exe -NoProfile -NonInteractive -File .\scripts\start_desktop_touch.ps1 -Action Verify -Stage1LabOnly # exit 0
 . ./scripts/resolve_python.ps1
 $env:RUSTPILOT_STAGE1_LIVE='1'
 $env:RUSTPILOT_VAULT_PATH=Join-Path ([IO.Path]::GetTempPath()) ("rp-" + [guid]::NewGuid() + ".json")
@@ -36,7 +36,7 @@ try {
     Remove-Item Env:RUSTPILOT_STAGE1_LIVE, Env:RUSTPILOT_VAULT_PATH
     .\scripts\stop_desktop_touch.ps1
 }
-powershell.exe -NoProfile -NonInteractive -File .\scripts\start_desktop_touch.ps1 -Action Verify # exit 1
+powershell.exe -NoProfile -NonInteractive -File .\scripts\start_desktop_touch.ps1 -Action Verify -Stage1LabOnly # exit 1
 Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq 23847 # no results
 ```
 

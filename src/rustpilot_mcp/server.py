@@ -4,7 +4,9 @@ import argparse
 import base64
 import json
 import logging
+import os
 import re
+import secrets
 import sys
 import warnings
 from typing import Any
@@ -29,7 +31,8 @@ from starlette.responses import JSONResponse
 from .blind_gate import (BLIND_MODE_ACTIVE, AlreadyRunning, ResultScrubber, ShutdownCleanupFailed,
                          UnsafeOutput, gate, own_windows_session)
 from .png import MAX_PNG_BYTES, canonical_png, valid_dimensions
-from .upstream import DesktopClient, DesktopReply, DispatchUncertain, UpstreamError
+from .upstream import (NATIVE_TOOL, DesktopClient, DesktopReply, DispatchUncertain, UpstreamError,
+                       reserve_legacy_endpoint)
 from .vault import (ClipboardCleanupPending, EnvRecoveryIncomplete, EnvWriteRolledBack, Vault,
                     clipboard_cleanup_pending)
 from .vault import clear_clipboard as _clear_clipboard
@@ -53,8 +56,9 @@ vault: Vault | None = None
 _TOOLS = {}
 _DESKTOP = frozenset({"desktop_observe", "desktop_screenshot", "desktop_batch", "desktop_action",
                       "desktop_terminal", "desktop_windows"})
+_HTTP_PORT = 23848
 _ERROR_TEXT = "The operation failed without releasing diagnostic data."
-_UNCERTAIN_TEXT = "Desktop completion is unknown. Restart both the owned desktop runner and aggregator before continuing."
+_UNCERTAIN_TEXT = "Desktop completion is unknown. Stop the aggregator and its owned desktop children before restarting."
 
 
 class _Rejected(Exception):
@@ -267,6 +271,14 @@ async def _desktop(tool: str, params: dict, *, allow_image: bool = False, window
         raise
     except UpstreamError:
         raise _Rejected("UPSTREAM_ERROR", "Desktop service could not complete the request.") from None
+    if tool == NATIVE_TOOL:
+        structured = raw.result.get("structuredContent")
+        if (not isinstance(structured, dict) or not isinstance(proof := structured.get("provenance"), dict)
+                or proof.get("engine") != "rust-uia" or proof.get("fresh") is not True
+                or not isinstance(window := structured.get("window"), dict) or window.get("hwnd") != params["hwnd"]
+                or not isinstance(structured.get("elements"), list) or not structured["elements"]
+                or raw.result["content"]):
+            raise _Rejected("UPSTREAM_ERROR", "Native UIA read could not be verified.")
     return _upstream_result(raw, image_hwnd=params["hwnd"] if allow_image and not gate.active else None,
                             windows_only=windows_only)
 
@@ -275,6 +287,10 @@ def _hwnd(value: Any) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,20}", value) or not 0 < int(value) < 2**64:
         raise _invalid()
     return value
+
+
+def _native_params(hwnd: Any) -> dict:
+    return {"hwnd": str(int(_hwnd(hwnd)))}
 
 
 def _string(value: Any, limit: int) -> str:
@@ -405,9 +421,9 @@ _MACRO = {"focus_window": _focus, "keyboard": _keyboard, "click_element": _click
 
 @_tool(read=True, destructive=False, repeat=True, open_world=True)
 async def desktop_observe(hwnd: str, mode: str = "text") -> _Reply:
-    """Observe one decimal HWND. Prefer UIA text (no OCR fallback). Explicit alternatives: ocr, image."""
+    """Observe one decimal HWND. Text requires a fresh Rust UIA read; no cache or fallback. Explicit alternatives: ocr, image."""
     if mode == "text":
-        return await _desktop("screenshot", _text_shot({"hwnd": hwnd}))
+        return await _desktop(NATIVE_TOOL, _native_params(hwnd))
     if mode == "ocr":
         return await _desktop("screenshot", {"hwnd": _hwnd(hwnd), "detail": "ocr", "ocrFallback": "never"})
     if mode == "image":
@@ -428,7 +444,7 @@ async def desktop_screenshot(hwnd: str = "") -> _Reply:
 
 @_tool(read=False, destructive=True, repeat=False, open_world=True)
 async def desktop_batch(steps: list[dict]) -> _Reply:
-    """One stop-on-error macro of 1–50 {tool,params} steps: focus_window, keyboard, click_element, scroll (UIA), screenshot (HWND text only), desktop_state, window_dock, sleep. No nesting."""
+    """Run 1–50 ordered stop-on-error steps: focus_window, keyboard, click_element, scroll, screenshot (fresh Rust UIA text only), desktop_state, window_dock, sleep. No nesting."""
     if not 1 <= len(steps) <= 50:
         raise _invalid()
     validated = []
@@ -443,7 +459,33 @@ async def desktop_batch(steps: list[dict]) -> _Reply:
             if sleep_ms > 10_000:
                 raise _invalid()
         validated.append({"tool": tool, "params": params})
-    return await _desktop("run_macro", {"steps": validated, "stop_on_error": True})
+    if not any(step["tool"] == "screenshot" for step in validated):
+        return await _desktop("run_macro", {"steps": validated, "stop_on_error": True})
+
+    # A mixed batch cannot forward the text steps into upstream's cached,
+    # fallback-enabled screenshot macro. Keep the same serialized gate over
+    # the entire batch and stop on the first failed step, without replay.
+    rows = []
+    size = 0
+    for i, step in enumerate(validated):
+        tool, params = step["tool"], step["params"]
+        if tool == "sleep":
+            await anyio.sleep(params["ms"] / 1000)
+            data = None
+        else:
+            if tool == "screenshot":
+                reply = await _desktop(NATIVE_TOOL, _native_params(params["hwnd"]))
+            else:
+                reply = await _desktop(tool, params)
+            data = reply.structured_content
+            if data is None:
+                data = [json.loads(part.text) for part in reply.content]
+        row = {"step": i, "tool": tool, "ok": True, "result": data}
+        size += len(json.dumps(row, ensure_ascii=True))
+        if size > 16 * 1024 * 1024:
+            raise UnsafeOutput("Batch result exceeded the output limit.")
+        rows.append(row)
+    return _object_result({"steps_total": len(rows), "steps_completed": len(rows), "results": rows})
 
 
 async def _windows(params: dict) -> _Reply:
@@ -475,7 +517,7 @@ async def desktop_action(action: str, params: dict) -> _Reply:
 
 @_tool(read=False, destructive=True, repeat=False, open_world=True)
 async def desktop_terminal(command: str, pane_id: str, pattern: str = "RUSTPILOT_DONE") -> _Reply:
-    """Run in a classic console (decimal HWND) with background keys and UIA-only output. Command output must emit the completion pattern without its literal appearance in the echoed command."""
+    """Run in a classic console (decimal HWND) with background keys and upstream UIA output (may use PowerShell; no OCR output). Emit the completion pattern without its literal appearance in the echoed command."""
     pane = _hwnd(pane_id)
     command = _string(command, 10_000)
     pattern = _string(pattern, 512)
@@ -619,8 +661,9 @@ for _request in (types.ReadResourceRequest, types.GetPromptRequest):
 class _LoopbackHTTP:
     """Reject rebinding, redirects and malformed input before the SDK can echo it."""
 
-    def __init__(self, app):
+    def __init__(self, app, bearer: bytes):
         self.app = app
+        self.authorization = b"Bearer " + bearer
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -636,8 +679,14 @@ class _LoopbackHTTP:
         peer = scope.get("client")
         unsafe_headers = any(key in {b"forwarded", b"via"} or key.startswith((b"x-forwarded-", b"sec-fetch-"))
                              for key, _ in headers)
-        if not peer or peer[0] != "127.0.0.1" or hosts != [b"127.0.0.1:23848"] or origins or unsafe_headers:
+        if (not peer or peer[0] != "127.0.0.1" or hosts != [f"127.0.0.1:{_HTTP_PORT}".encode()]
+                or origins or unsafe_headers):
             await JSONResponse({"error": "Direct loopback client required."}, status_code=403)(scope, receive, send)
+            return
+        auth = [value for key, value in headers if key == b"authorization"]
+        if len(auth) != 1 or not secrets.compare_digest(auth[0], self.authorization):
+            await JSONResponse({"error": "Unauthorized."}, status_code=401,
+                               headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
             return
         if len(versions) > 1 or versions and versions[0].decode("latin-1") not in SUPPORTED_PROTOCOL_VERSIONS:
             await JSONResponse({"error": "Unsupported protocol version."}, status_code=400)(scope, receive, send)
@@ -673,26 +722,38 @@ class _LoopbackHTTP:
         await self.app(scope, receive, send)
 
 
+async def _run(http: bool, bearer: bytes | None) -> None:
+    try:
+        if http:
+            await mcp.run_async(transport="streamable-http", host="127.0.0.1", port=_HTTP_PORT, path="/mcp",
+                                show_banner=False, middleware=[Middleware(_LoopbackHTTP, bearer=bearer)],
+                                uvicorn_config={"proxy_headers": False, "access_log": False, "log_config": None,
+                                                "timeout_graceful_shutdown": 60})
+        else:
+            await mcp.run_async(transport="stdio", show_banner=False)
+    finally:
+        await upstream.aclose()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--http", action="store_true", help="listen only on http://127.0.0.1:23848/mcp")
+    parser.add_argument("--http", action="store_true", help="authenticated MCP on http://127.0.0.1:23848/mcp")
     args = parser.parse_args()
+    bearer = None
+    if args.http:
+        value = os.environ.pop("RUSTPILOT_MCP_HTTP_BEARER", "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", value):
+            raise SystemExit("RUSTPILOT_HTTP_AUTH_REQUIRED")
+        bearer = value.encode("ascii")
     # Some SDK transport validation paths log raw requests to the root logger.
     # Do not emit dependency logs, including those triggered by invalid input.
     logging.disable(sys.maxsize)
     try:
-        with own_windows_session():
+        with own_windows_session(), reserve_legacy_endpoint():
             from .vault import cleanup_clipboard_on_shutdown
 
             try:
-                if args.http:
-                    mcp.run(transport="streamable-http", host="127.0.0.1", port=23848, path="/mcp", show_banner=False,
-                            middleware=[Middleware(_LoopbackHTTP)], uvicorn_config={
-                                "proxy_headers": False, "access_log": False, "log_config": None,
-                                "timeout_graceful_shutdown": 60,
-                            })
-                else:
-                    mcp.run(transport="stdio", show_banner=False)
+                anyio.run(_run, args.http, bearer)
             finally:
                 try:
                     clean = cleanup_clipboard_on_shutdown()
@@ -702,6 +763,8 @@ def main() -> None:
                     raise ShutdownCleanupFailed() from None
     except ShutdownCleanupFailed:
         raise SystemExit("RUSTPILOT_SHUTDOWN_FAILED") from None
+    except UpstreamError:
+        raise SystemExit("RUSTPILOT_RETIRED_ENDPOINT_CONFLICT") from None
     except AlreadyRunning:
         print("RUSTPILOT_ALREADY_RUNNING", file=sys.stderr)
         raise SystemExit(2) from None

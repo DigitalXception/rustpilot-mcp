@@ -1,6 +1,15 @@
 #requires -Version 5.1
 [CmdletBinding()]
-param([ValidateSet('Start', 'Stop', 'Verify', 'Worker')][string]$Action = 'Start')
+param(
+    [ValidateSet('Start', 'Stop', 'Verify', 'Worker')][string]$Action = 'Start',
+    [switch]$Stage1LabOnly
+)
+
+# Emergency/legacy cleanup needs no opt-in. A raw server is never a Stage 2
+# dependency and must not be started on a deployed or tunneled host.
+if ($Action -ne 'Stop' -and -not $Stage1LabOnly) {
+    throw 'Raw HTTP runner retired for deployment. -Stage1LabOnly is for an isolated, untunneled test desktop only.'
+}
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -177,9 +186,9 @@ function Invoke-Worker {
     # Do not ever join the caller's existing PowerShell process to the job.
     $argv = [Environment]::GetCommandLineArgs()
     $last = $argv.Length - 1
-    if ($last -lt 4 -or $argv[$last - 3] -ne '-File' -or
-        $argv[$last - 2] -ne $PSCommandPath -or $argv[$last - 1] -ne '-Action' -or
-        $argv[$last] -ne 'Worker') { throw 'Worker must be launched in a dedicated PowerShell process.' }
+    if ($last -lt 5 -or $argv[$last - 4] -ne '-File' -or
+        $argv[$last - 3] -ne $PSCommandPath -or $argv[$last - 2] -ne '-Action' -or
+        $argv[$last - 1] -ne 'Worker' -or $argv[$last] -ne '-Stage1LabOnly') { throw 'Worker must be launched in a dedicated PowerShell process.' }
 
     $stop = $null
     $ready = $null
@@ -314,7 +323,7 @@ try {
         }
         if (-not (Test-PinnedPackage)) { throw "Expected local desktop-touch package $version after npm ci." }
         [void](New-Item -ItemType Directory -Force -Path $state)
-        $workerArgs = '-NoProfile -NonInteractive -File "{0}" -Action Worker' -f $PSCommandPath
+        $workerArgs = '-NoProfile -NonInteractive -File "{0}" -Action Worker -Stage1LabOnly' -f $PSCommandPath
         $windowsPowerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
         $worker = Start-Process -FilePath $windowsPowerShell -ArgumentList $workerArgs `
             -WorkingDirectory $root -WindowStyle Hidden -PassThru `

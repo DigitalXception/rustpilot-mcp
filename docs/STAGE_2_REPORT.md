@@ -1,13 +1,13 @@
 # Stage 2 report — local privacy boundary
 
-**Stage 2: PASS · reviewer SHIP.** Final staged T8–T14 passed 7/7 in 57.788 s, with zero failures or skips. The nested Stage 1 regression, staged secret scan, and independent security review also passed. [Stage status](STAGE_STATUS.md) · [Independent Astra audit verdict](https://github.com/DigitalXception/rustpilot-mcp/blob/8260dae255584485994ec61aee0521f146b29a58/docs/STAGE_2_AUDIT.md).
+**Current Stage 2: HOLD.** The historical 7/7 and reviewer verdict below covered the earlier TCP-using tree, not the remediated boundary. See [current status](STAGE_STATUS.md) and [Stage 2 boundary](STAGE_2_BOUNDARY.md).
 
 - **Reviewed implementation:** [`d18b5b2868aa6fd7f45f52b9bb0dbb509adeb905`](https://github.com/DigitalXception/rustpilot-mcp/commit/d18b5b2868aa6fd7f45f52b9bb0dbb509adeb905), exactly matching reviewed tree `cb20240d43aa958835e4e50b391fc6a7b44d7384`.
 - **Audit evidence commit:** [`8260dae255584485994ec61aee0521f146b29a58`](https://github.com/DigitalXception/rustpilot-mcp/commit/8260dae255584485994ec61aee0521f146b29a58).
 
 ## Install and run
 
-Use Windows with Python 3.12 or newer; the live suite requires Python 3.12. For desktop operations, meet the [Stage 1 prerequisites](STAGE_1_REPORT.md) and start its owned loopback runner before the aggregator. From the repository root in PowerShell:
+Use Windows with Python 3.12 or newer; the live suite requires Python 3.12. Meet the [Stage 1 runtime prerequisites](STAGE_1_REPORT.md), but **do not start its raw HTTP runner**. Supply the absolute directory of the trusted, verified desktop-touch 2.4.6 release as `RUSTPILOT_DESKTOP_TOUCH_RELEASE`, with `dist/index.js` and the bundled native engine in their original locations. Provision it with the pinned npm launcher on an approved setup host; store it and Node in trusted local paths as described in the [boundary](STAGE_2_BOUNDARY.md). The aggregator neither downloads the runtime nor accepts a downstream URL.
 
 ```powershell
 py -3.12 -m venv .venv
@@ -15,18 +15,18 @@ $python = (Resolve-Path .\.venv\Scripts\python.exe).Path
 & $python -m pip install .
 
 .\scripts\check_prereqs.ps1
-.\scripts\start_desktop_touch.ps1
+# Trusted launch configuration must set RUSTPILOT_DESKTOP_TOUCH_RELEASE.
 ```
 
-Choose one aggregator transport. Stdio is the default; configure the MCP client to launch the process rather than typing into it. In HTTP mode, connect the client to exactly `http://127.0.0.1:23848/mcp`:
+Choose one aggregator transport. Stdio is the default; configure the trusted MCP client to launch it. HTTP is on `http://127.0.0.1:23848/mcp` and requires explicit protected provisioning of `RUSTPILOT_MCP_HTTP_BEARER` before launch:
 
 ```powershell
 & $python -m rustpilot_mcp.server         # stdio
 # OR:
-& $python -m rustpilot_mcp.server --http  # Streamable HTTP, IPv4 loopback only
+& $python -m rustpilot_mcp.server --http  # authenticated Streamable HTTP, IPv4 loopback only
 ```
 
-The HTTP endpoint uses the literal loopback Host and exact `/mcp` path; it does not redirect or trust forwarded-proxy headers. No URL query parameters are needed. Raw HTTP MCP clients should `POST` with `Content-Type: application/json` and `Accept: application/json, text/event-stream`, send `initialize` then `notifications/initialized`, and carry the returned `Mcp-Session-Id` and negotiated `Mcp-Protocol-Version` on subsequent requests. Keep session IDs out of logs. Only the aggregator is an MCP client endpoint; the owned desktop-touch server at `127.0.0.1:23847/mcp` must stay private and must never be tunneled directly. The upstream client uses neither environment proxies nor redirects. After use, stop your aggregator, then stop the Stage 1 runner with `.\scripts\stop_desktop_touch.ps1` if you started it.
+The HTTP endpoint requires the literal loopback Host, exact `/mcp` path, and the configured `Authorization: Bearer …` on every request; it does not redirect or trust forwarded-proxy headers. MCP `POST` uses `Content-Type: application/json` and `Accept: application/json, text/event-stream`; send `initialize`, then `notifications/initialized`, and carry the returned `Mcp-Session-Id` and negotiated `Mcp-Protocol-Version` on subsequent requests. Keep authorization and session IDs out of logs. Do not point clients at port `23847`: the aggregator reserves it without listening and refuses startup if occupied. Stopping the aggregator closes its owned child pipes.
 
 ## Exact public tools and annotations
 
@@ -34,11 +34,11 @@ The HTTP endpoint uses the literal loopback Host and exact `/mcp` path; it does 
 
 | Tool and arguments | R/D/I/O | Behavior and limits |
 | --- | --- | --- |
-| `desktop_observe(hwnd, mode="text")` | `T/F/T/T` | One decimal HWND. UIA text disables OCR fallback; `ocr` and `image` are explicit alternatives outside blind mode. No global diff. |
+| `desktop_observe(hwnd, mode="text")` | `T/F/T/T` | One decimal HWND. Text requires fresh Rust UIA with no cache or fallback; `ocr` and `image` are explicit alternatives outside blind mode. No global diff. |
 | `desktop_screenshot(hwnd="")` | `T/F/T/T` | Explicit, background, HWND-scoped inline PNG outside blind mode. The aggregator verifies the requested window and decodes and rebuilds the PNG. The default permits an argument-free blind denial; capture requires a valid HWND. |
-| `desktop_batch(steps)` | `F/T/F/T` | 1–50 `{tool, params}` steps, prevalidated as a whole; one stop-on-error upstream `run_macro` invocation. No nested macros. |
+| `desktop_batch(steps)` | `F/T/F/T` | 1–50 `{tool, params}` steps, prevalidated as a whole, stop on error, no nesting. Text steps use the fresh Rust reader under the batch's gate; other batches use one upstream `run_macro`. |
 | `desktop_action(action, params)` | `F/T/F/T` | Targeted `click`, `type`, `hotkey`, `scroll`, or `window`; see inputs below. |
-| `desktop_terminal(command, pane_id, pattern="RUSTPILOT_DONE")` | `F/T/F/T` | Classic console decimal HWND; background keystrokes without clipboard, UIA-only output, pattern completion, 30-second limit. No separate local shell path. |
+| `desktop_terminal(command, pane_id, pattern="RUSTPILOT_DONE")` | `F/T/F/T` | Classic console decimal HWND; background keystrokes without clipboard, upstream UIA output (may use PowerShell UIA; no OCR output), pattern completion, 30-second limit. Not a fresh Rust-only route. |
 | `desktop_windows(action="list", hwnd="", title="", corner="", width=0, height=0)` | `F/F/F/T` | List visible top-level windows, focus by HWND/title, or pin/unpin/dock by title. Dock defaults to 480×360, bottom-right. |
 | `blind_mode_enter(reason)` | `F/F/T/F` | Nonblank, non-secret reason (max 500 characters). Re-entering preserves the original reason and start time. |
 | `blind_mode_exit(clear_clipboard=True)` | `F/T/F/F` | Clear clipboard before unlocking by default. Failed or unresolved cleanup leaves the lock engaged. |
@@ -55,7 +55,7 @@ The HTTP endpoint uses the literal loopback Host and exact `/mcp` path; it does 
 ### Inputs and routing tips
 
 - Use `desktop_windows(action="list")` for visible HWNDs, then `desktop_observe(hwnd="<decimal HWND>", mode="text")` for scoped observation. HWNDs are decimal strings, not window titles or hexadecimal handles. No observation is safe while blind, including UIA text. Outside blind mode, prefer text before explicit OCR or image.
-- For `desktop_action`, `click` takes `hwnd` or `windowTitle` plus `name` or `automationId` and optional `controlType`; `type` takes a target and `text` with optional `replaceAll`; `hotkey` takes a target and `keys`. Type/hotkey accept `method=foreground|background|auto`; clipboard shortcuts are rejected. `scroll` is UIA scroll-to-element by target and `name`, not coordinate scrolling or OCR. `window` takes `desktop_windows` arguments. `dock` accepts `corner=top-left|top-right|bottom-left|bottom-right` and dimensions of 1–8192 px.
+- For `desktop_action`, `click` takes `hwnd` or `windowTitle` plus `name` or `automationId` and optional `controlType`; `type` takes a target and `text` with optional `replaceAll`; `hotkey` takes a target and `keys`. Type/hotkey accept `method=foreground|background|auto`; clipboard shortcuts are rejected. `scroll` requests upstream UIA scroll-to-element by target and `name`; it is not a fresh Rust-only route. `window` takes `desktop_windows` arguments. `dock` accepts `corner=top-left|top-right|bottom-left|bottom-right` and dimensions of 1–8192 px.
 - `desktop_batch` allows only `focus_window`, `keyboard` (`type`/`press`), `click_element`, `scroll` (UIA only), `screenshot` (HWND text with `ocrFallback="never"`), `desktop_state` (empty params), `window_dock`, and `sleep` (`ms`, max 10,000 ms total). Prefer batching predictable steps, not conditional decisions.
 - For commands, prefer `desktop_terminal` to screenshot or repeated typing/reading. Give a completion pattern that appears in the command's output but not in its echoed input. Command and pattern limits are 10,000 and 512 characters respectively.
 - Vault names are 1–64 ASCII characters, starting with a letter or digit and otherwise allowing letters, digits, `.`, `_` and `-`. Use a non-secret name and an optional printable `service` (max 128 characters). Metadata includes `length` and `last4`; `last4` is fully masked for secrets shorter than 12 characters.
@@ -66,7 +66,7 @@ The HTTP endpoint uses the literal loopback Host and exact `/mcp` path; it does 
 - A named mutex permits one aggregator CLI process per Windows session across stdio and HTTP. Within that process, a lock serializes tool preflight, upstream dispatch, output sanitization, and blind transitions. The blind denial is `isError: true` with `BLIND_MODE_ACTIVE`; `upstream_dispatch_count` does not increase. If an upstream operation may still be running after a lost reply, the process refuses further desktop operations and blind entry until both the owned runner and aggregator are safely restarted. Blind state is not persisted across restarts.
 - Outgoing dynamic text, including nested JSON text and untrusted keys, is scrubbed against stored values. Upstream diagnostics, resource links and unexpected binary content are not passed through. Only an explicit scoped capture can return an image outside blind mode: the aggregator verifies the HWND, source and dimensions, decodes the PNG and rebuilds it with only rendering data. This does not redact pixels, protect a value not yet captured, or promise detection of arbitrary encodings or splits. Never put plaintext in arguments, prompts, shell commands, screenshots, or logs.
 - The client instructions require voice confirmation, **“Yes, I approve”**, before file/folder deletion, elevation/admin/UAC, purchases, API-key creation/deletion, and Windows settings changes. Denial or ambiguity means no action. This is client policy, not server-verified voice authorization.
-- Stage 2 assumes a trusted local Windows user and trusted local software. Other local software can contact the loopback upstream directly, outside the aggregator lock; loopback is not authentication. Never tunnel upstream port `23847`. Current-user DPAPI is not a sandbox against software running as that user or an administrator. The clipboard, focused application, and exported env files are explicit disclosure surfaces.
+- Only the aggregator sees its private upstream pipes. Even same-host network clients cannot use a raw backend listener in the supported topology. Protect the trusted Windows account, release, process handles and launch credential; an administrator, compromised service identity, or deliberately authorized shell operator is outside this boundary. See the [trust and identity assumptions](STAGE_2_BOUNDARY.md). The clipboard, focused application, and exported env files are explicit disclosure surfaces.
 - Runtime storage defaults to <code>%APPDATA%\rustpilot-vault\vault&#46;enc.json</code>; `RUSTPILOT_VAULT_PATH` can point to isolated local state. It holds current-user DPAPI ciphertext and approved metadata, not plaintext. File handling rejects protected paths, non-fixed drives, reparse points and hardlink aliases. Repository policy forbids any committed path component matching `*vault*`, including source/test filenames; the implementation lives in [`store.py`](../src/rustpilot_mcp/store.py), and [`__init__.py`](../src/rustpilot_mcp/__init__.py) registers the public `rustpilot_mcp.vault` import alias. The live suite is [`tests/test_stage2_aggregator.py`](../tests/test_stage2_aggregator.py). The default runtime path above is rendered with an HTML escape to keep literal secret-filename markers out of tracked text; no scanner exception or force-add is needed.
 
 ### Cleanup and export behavior
@@ -74,33 +74,31 @@ The HTTP endpoint uses the literal loopback Host and exact `/mcp` path; it does 
 - Clipboard cleanup retries transient contention with bounded backoff. It verifies the sequence and private marker for a published write; if the sequence could not be captured, it checks the retained owner and nonce. A replacement write, even with identical text, is left alone. `clipboard_cleanup_pending` indicates unresolved cleanup failure, not a normal copy timer. An unverified cleanup can return `CLIPBOARD_CLEANUP_PENDING` and prevents blind exit, even with `clear_clipboard=False`. On graceful stdio EOF, shutdown retries any pending cleanup rather than waiting for its timer; unresolved cleanup exits nonzero with `RUSTPILOT_SHUTDOWN_FAILED` on stderr. Forced termination is not covered.
 - Env export writes only through the pinned destination handle, with no plaintext temporary file. If a write fails, it attempts to restore the original bytes from memory or delete a newly created file by handle. The wire reports `ENV_WRITE_ROLLED_BACK` if recovery succeeds or `ENV_RECOVERY_INCOMPLETE` if it cannot verify recovery. These and the clipboard failure use fixed messages without paths, secret values, or native diagnostics. Env export is not crash-atomic: a reader may see an in-progress write, and a crash or forced termination can prevent recovery.
 
-## Final HTTP smoke (non-desktop)
+## Historical HTTP smoke (prior TCP-using tree, non-desktop)
 
 The owned process listened on `127.0.0.1:23848` with an isolated `RUSTPILOT_VAULT_PATH`. A real HTTP client negotiated MCP `2025-11-25` and used only initialization, `tools/list`, and `blind_mode_status`. Discovery returned exactly 15 tools with all four annotations: 6,385 JSON-RPC body bytes, or 7,369 B including initialization, below 32,000 B. The status was inactive with `upstream_dispatch_count=0` and `clipboard_cleanup_pending=false`. The owned process was stopped. These HTTP body counts do not include stdio line endings.
 
-To repeat the HTTP-only check, use a fresh file path under an outside-repository temporary directory for `RUSTPILOT_VAULT_PATH`, check that port 23848 is free, launch `--http`, and call only discovery and status using the handshake above. No Stage 1 runner is required for that check. Stop only your process and remove the isolated directory.
+Use `tests/test_stage2_boundary.py` for the current inert local transport fixture. It does not inspect or reuse any prior raw runner or the actual tunnel.
 
 ## Reproduce the opt-in live gate
 
 **This replaces and clears the Windows clipboard and opens disposable windows.** Use one exclusive, unlocked, credential-free test desktop. Close Notepad, signed-in browsers and other sensitive windows before starting. Do not concurrently interact with the desktop or use a real secret. Use the Python 3.12 environment above and the installed Helium fixture required by Stage 1. The suite sets a new `RUSTPILOT_VAULT_PATH` outside the repo for each test, uses dummy-only data, exercises DPAPI and clipboard/file side effects, and launches its own stdio aggregator. Do not run a manual aggregator or supply a real vault path for this test.
 
 ```powershell
-.\scripts\start_desktop_touch.ps1
+# Set RUSTPILOT_DESKTOP_TOUCH_RELEASE to the reviewed release as above.
+# Confirm an exclusive lab, without an active tunnel, Stage 1 runner or aggregator.
 try {
-    powershell.exe -NoProfile -NonInteractive -File .\scripts\start_desktop_touch.ps1 -Action Verify
-    if ($LASTEXITCODE -ne 0) { throw 'Owned Stage 1 runner is not ready.' }
     $env:RUSTPILOT_STAGE2_LIVE = '1'
     & $python -m unittest discover -s tests -p test_stage2_aggregator.py -v
     if ($LASTEXITCODE -ne 0) { throw 'Stage 2 live gate failed.' }
 } finally {
     Remove-Item Env:RUSTPILOT_STAGE2_LIVE -ErrorAction SilentlyContinue
-    .\scripts\stop_desktop_touch.ps1
 }
 ```
 
-A skipped test is not a pass. T14 runs the full seven-test Stage 1 regression and secret scan; the publication gate requires a clean scan of the final staged index and tracked working copies.
+A skipped test is not a pass. T14 runs the full seven-test Stage 1 regression as a separate raw lab only after all Stage 2 aggregators are stopped, then stops its lab runner. The publication gate requires a clean scan of the final staged index and tracked working copies.
 
-## Final staged live gate — 7/7, zero failures or skips, no mocks
+## Historical staged live gate — 7/7 on the prior TCP-using tree
 
 These are the results for the reviewed tree. The pre-fix staged 7/7 run (index fingerprint `28048a434973d95826d4766e06b8d6e12d91ce08`) was preliminary; the first security pass was **NEEDS_WORK**, not Astra sign-off.
 

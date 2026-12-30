@@ -1,21 +1,29 @@
-"""Bounded, private Streamable HTTP client for the Stage 1 desktop-touch runner."""
+"""Bounded MCP over inherited child-process pipes, never a network upstream."""
 
+import errno
 import json
-from collections.abc import AsyncIterator
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import anyio
-import httpx
 
 from .blind_gate import STRICT_JSON
 
-UPSTREAM_URL = "http://127.0.0.1:23847/mcp"
+RELEASE_VERSION = "2.4.6"
+NATIVE_TOOL = "native_uia_observe"
+LEGACY_PORT = 23847
 _PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26")
 _MAX_REPLY = 16 * 1024 * 1024
 _UPSTREAM_TOOLS = frozenset({
     "screenshot", "run_macro", "click_element", "keyboard", "scroll",
-    "focus_window", "desktop_state", "window_dock", "terminal",
+    "focus_window", "desktop_state", "window_dock", "terminal", NATIVE_TOOL,
 })
 
 
@@ -37,15 +45,26 @@ class DesktopReply:
     structured_source: str | None = None
 
 
-async def _bounded_chunks(response: httpx.Response) -> AsyncIterator[bytes]:
-    if response.headers.get("Content-Encoding", "identity").lower().strip() != "identity":
-        raise UpstreamError("Unexpected desktop response encoding.")
-    remaining = _MAX_REPLY
-    async for chunk in response.aiter_bytes():
-        remaining -= len(chunk)
-        if remaining < 0:
-            raise UpstreamError("Desktop reply exceeded the size limit.")
-        yield chunk
+@contextmanager
+def reserve_legacy_endpoint():
+    """Block accidental coexistence with the old Windows runner; do not listen."""
+    with ExitStack() as stack:
+        for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+            try:
+                guard = stack.enter_context(socket.socket(family, socket.SOCK_STREAM))
+                guard.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                if family == socket.AF_INET6:
+                    guard.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                guard.bind((address, LEGACY_PORT))
+            except OSError as exc:
+                # Some supported Windows installations have no IPv6 stack or
+                # no IPv6 loopback address. Never ignore a conflict/ACL failure.
+                if family == socket.AF_INET6 and exc.errno in {
+                    errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, 10047, 10049,
+                }:
+                    continue
+                raise UpstreamError("The retired desktop endpoint is not available to reserve.") from None
+        yield
 
 
 def _member_source(source: str, wanted: str) -> str:
@@ -117,117 +136,171 @@ def _matched(payload: bytes, request_id: int, *, tool_reply: bool, allow_notific
     return DesktopReply(result, structured_source)
 
 
-async def _read_reply(response: httpx.Response, request_id: int, *, tool_reply: bool) -> DesktopReply:
-    media_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower().strip()
-    if media_type == "application/json":
-        reply = _matched(b"".join([part async for part in _bounded_chunks(response)]), request_id, tool_reply=tool_reply)
-        if reply is not None:
-            return reply
-    elif media_type == "text/event-stream":
-        # Read only up to the matched response; an SSE stream need not close.
-        pending = bytearray()
-        data: list[bytes] = []
-        async for part in _bounded_chunks(response):
-            lines = part.split(b"\n")
-            if len(lines) == 1:
-                pending.extend(part)
+def _desktop_command(native: bool):
+    # This is trusted launch configuration, not an MCP parameter. Do not add an
+    # arbitrary command, argument, TCP URL, npm auto-fetch, or shell fallback.
+    root = Path(os.environ.get("RUSTPILOT_DESKTOP_TOUCH_RELEASE", ""))
+    node = shutil.which("node.exe")
+    if not root.is_absolute() or node is None or not Path(node).is_absolute():
+        raise UpstreamError("The reviewed desktop runtime is not configured.")
+    manifest = STRICT_JSON.decode((root / "package.json").read_text(encoding="utf-8"))
+    if (not isinstance(manifest, dict) or manifest.get("name") != "@harusame64/desktop-touch-mcp"
+            or manifest.get("version") != RELEASE_VERSION):
+        raise UpstreamError("The desktop runtime version is not supported.")
+    entry = root / "dist" / "index.js"
+    if native:
+        module = root / "dist" / "engine" / "native-engine.js"
+        command = [node, str(Path(__file__).with_name("native_observe.mjs")), str(module)]
+    else:
+        command = [node, str(entry)]  # Verified v2.4.6 default: stdio, no HTTP.
+    # No Node injection flags, upstream mode/diagnostics switches, app
+    # credentials, or aggregator HTTP credential in either child environment.
+    allowed = {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATH", "PATHEXT",
+               "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+               "PROGRAMDATA", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "TEMP", "TMP",
+               "DESKTOP_TOUCH_DISABLE_NATIVE_UIA"}
+    env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    # No upstream key-locker subsystem in this deployment; all secret actions
+    # belong to the aggregator. Don't persist backend diagnostic frames.
+    env.update(DESKTOP_TOUCH_DISABLE_KEY_LOCKER="1", DESKTOP_TOUCH_DIAGNOSTIC_LOG_DISABLE="1")
+    return command, root, env
+
+
+class _StdioSession:
+    def __init__(self) -> None:
+        self.proc: anyio.abc.Process | None = None
+        self.home: tempfile.TemporaryDirectory | None = None
+        self.pending = bytearray()
+        self.next_id = 0
+
+    async def send(self, method: str, args: dict, *, request: bool = True) -> int:
+        self.next_id += 1
+        body = {"jsonrpc": "2.0", "method": method, "params": args}
+        if request:
+            body["id"] = self.next_id
+        await self.proc.stdin.send(json.dumps(body, ensure_ascii=True, allow_nan=False).encode() + b"\n")
+        return self.next_id
+
+    async def reply(self, request_id: int, *, tool_reply: bool = False) -> DesktopReply:
+        while True:
+            end = self.pending.find(b"\n")
+            if end < 0:
+                if len(self.pending) >= _MAX_REPLY:
+                    raise UpstreamError("Desktop reply exceeded the size limit.")
+                self.pending.extend(await self.proc.stdout.receive(min(65536, _MAX_REPLY - len(self.pending))))
                 continue
-            pending.extend(lines[0])
-            for line in (bytes(pending), *lines[1:-1]):
-                line = line.removesuffix(b"\r")
-                if line.startswith(b"data:"):
-                    data.append(line[5:].removeprefix(b" "))
-                elif not line and data:
-                    body = b"\n".join(data)
-                    data.clear()
-                    if body and (reply := _matched(body, request_id, tool_reply=tool_reply, allow_notification=True)) is not None:
-                        return reply
-            pending = bytearray(lines[-1])
-    raise UpstreamError("Invalid desktop reply.")
+            payload = bytes(self.pending[:end])
+            del self.pending[:end + 1]
+            result = _matched(payload, request_id, tool_reply=tool_reply, allow_notification=True)
+            if result is not None:
+                return result
+
+    async def aclose(self) -> None:
+        try:
+            await self._close_process()
+        finally:
+            if self.home is not None:
+                self.home.cleanup()
+                self.home = None
+
+    async def _close_process(self) -> None:
+        proc, self.proc = self.proc, None
+        self.pending.clear()
+        if proc is None:
+            return
+        with anyio.CancelScope(shield=True):
+            try:
+                await proc.stdin.aclose()  # The upstream handles EOF and drains.
+            except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                pass
+            # Drain, don't log, in case shutdown writes a reply that wasn't consumed.
+            with anyio.move_on_after(3):
+                try:
+                    async for _ in proc.stdout:
+                        pass
+                except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                    pass
+                await proc.wait()
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await proc.aclose()
 
 
 class DesktopClient:
-    """One initialized session per operation; no open-ended GET or replay stream."""
+    """Only the serialized aggregator gate can dispatch on these pipe handles."""
 
     def __init__(self) -> None:
         self._dispatch_count = 0
+        self._sessions: dict[bool, _StdioSession] = {}
 
     @property
     def dispatch_count(self) -> int:
         return self._dispatch_count
 
+    async def _session(self, native: bool) -> _StdioSession:
+        if (old := self._sessions.get(native)) is not None:
+            return old
+        session = _StdioSession()
+        try:
+            with anyio.fail_after(12):
+                command, root, env = _desktop_command(native)
+                if not native:
+                    session.home = tempfile.TemporaryDirectory(prefix="rustpilot-desktop-", ignore_cleanup_errors=True)
+                    env["DESKTOP_TOUCH_MCP_HOME"] = session.home.name
+                session.proc = await anyio.open_process(
+                    command, cwd=root, env=env, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                req = await session.send("initialize", {
+                    "protocolVersion": _PROTOCOLS[0], "capabilities": {},
+                    "clientInfo": {"name": "rustpilot-mcp", "version": "0.2.0"},
+                })
+                reply = (await session.reply(req)).result
+                caps = reply.get("capabilities")
+                info = reply.get("serverInfo")
+                expected = "rustpilot-native-uia" if native else "desktop-touch"
+                if (reply.get("protocolVersion") not in _PROTOCOLS or not isinstance(caps, dict)
+                        or not isinstance(caps.get("tools"), dict) or not isinstance(info, dict)
+                        or info.get("name") != expected or info.get("version") != RELEASE_VERSION
+                        or (native and caps["tools"] != {"nativeRead": True})):
+                    raise UpstreamError("Incompatible desktop protocol or capability.")
+                await session.send("notifications/initialized", {}, request=False)
+        except BaseException:
+            await session.aclose()
+            raise
+        self._sessions[native] = session
+        return session
+
     async def call(self, tool: str, params: dict[str, Any]) -> DesktopReply:
         if tool not in _UPSTREAM_TOOLS:
             raise UpstreamError("Unsupported desktop operation.")
-        headers = {
-            "Accept": "application/json, text/event-stream",
-            "Accept-Encoding": "identity",
-        }
-        async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=35.0) as client:
-            try:
-                with anyio.fail_after(8):
-                    info = await self._post(client, headers, "initialize", {
-                        "protocolVersion": _PROTOCOLS[0], "capabilities": {},
-                        "clientInfo": {"name": "rustpilot-mcp", "version": "0.2.0"},
-                    }, request_id=1)
-                    initialize = info.result if info is not None else {}
-                    version = initialize.get("protocolVersion")
-                    capabilities = initialize.get("capabilities")
-                    if (version not in _PROTOCOLS or not isinstance(capabilities, dict)
-                            or not isinstance(capabilities.get("tools"), dict)):
-                        raise UpstreamError("Incompatible desktop protocol.")
-                    headers["Mcp-Protocol-Version"] = version
-                    await self._post(client, headers, "notifications/initialized", {})
-                try:
-                    with anyio.fail_after(40):
-                        result = await self._post(client, headers, "tools/call", {
-                            "name": tool, "arguments": params,
-                        }, request_id=2)
-                        if result is None:
-                            raise UpstreamError("Missing desktop result.")
-                        return result
-                except _RemoteError:
-                    raise UpstreamError("Desktop request failed.") from None
-                except Exception:
-                    # Do not offer a blind-safe transition after an operation for
-                    # which the upstream might have executed but not replied.
-                    raise DispatchUncertain("Desktop operation completion is unknown.") from None
-            except UpstreamError:
-                raise
-            except Exception:
-                raise UpstreamError("Desktop service unavailable.") from None
-            finally:
-                if "Mcp-Session-Id" in headers:
-                    with anyio.move_on_after(2, shield=True):
-                        try:
-                            async with client.stream("DELETE", UPSTREAM_URL, headers=headers):
-                                pass
-                        except Exception:
-                            pass  # Session cleanup does not alter the tool verdict.
+        try:
+            session = await self._session(tool == NATIVE_TOOL)
+        except Exception:
+            raise UpstreamError("Desktop service unavailable.") from None
+        if session.proc.returncode is not None:
+            # Never automatically replace a prior session or replay operations.
+            raise UpstreamError("Desktop service unavailable.")
+        try:
+            with anyio.fail_after(40):
+                self._dispatch_count += 1
+                req = await session.send("tools/call", {"name": tool, "arguments": params})
+                return await session.reply(req, tool_reply=True)
+        except _RemoteError:
+            raise UpstreamError("Desktop request failed.") from None
+        except Exception:
+            # A lost or invalid response does not prove the operation stopped.
+            raise DispatchUncertain("Desktop operation completion is unknown.") from None
 
-    async def _post(
-        self,
-        client: httpx.AsyncClient,
-        headers: dict[str, str],
-        method: str,
-        params: dict[str, Any],
-        *,
-        request_id: int | None = None,
-    ) -> DesktopReply | None:
-        request = {"jsonrpc": "2.0", "method": method, "params": params}
-        if request_id is not None:
-            request["id"] = request_id
-        if method == "tools/call":
-            # Serialized by the gate. Counts attempted dispatch, even if no
-            # reply arrives. Not incremented for session housekeeping.
-            self._dispatch_count += 1
-        async with client.stream("POST", UPSTREAM_URL, headers=headers, json=request) as response:
-            if response.status_code != (202 if request_id is None else 200):
-                raise UpstreamError("Unexpected desktop response status.")
-            if request_id is None:
-                return None
-            if method == "initialize" and (session := response.headers.get("Mcp-Session-Id")):
-                if len(session) > 256 or not all(33 <= ord(char) <= 126 for char in session):
-                    raise UpstreamError("Invalid desktop session.")
-                headers["Mcp-Session-Id"] = session
-            return await _read_reply(response, request_id, tool_reply=method == "tools/call")
+    async def aclose(self) -> None:
+        # Attempt both cleanups even if one child closes its pipes unexpectedly.
+        sessions, self._sessions = self._sessions, {}
+        try:
+            if (session := sessions.get(False)) is not None:
+                await session.aclose()
+        finally:
+            if (session := sessions.get(True)) is not None:
+                await session.aclose()
