@@ -30,8 +30,9 @@ from starlette.responses import JSONResponse
 
 from .blind_gate import (BLIND_MODE_ACTIVE, AlreadyRunning, ResultScrubber, ShutdownCleanupFailed,
                          UnsafeOutput, gate, own_windows_session)
+from .desktop_output import project
 from .png import MAX_PNG_BYTES, canonical_png, valid_dimensions
-from .upstream import (NATIVE_TOOL, DesktopClient, DesktopReply, DispatchUncertain, UpstreamError,
+from .upstream import (NATIVE_TOOL, NATIVE_WINDOWS, DesktopClient, DesktopReply, DispatchUncertain, UpstreamError,
                        reserve_legacy_endpoint)
 from .vault import (ClipboardCleanupPending, EnvRecoveryIncomplete, EnvWriteRolledBack, Vault,
                     clipboard_cleanup_pending)
@@ -54,7 +55,7 @@ with warnings.catch_warnings():
 upstream = DesktopClient()
 vault: Vault | None = None
 _TOOLS = {}
-_DESKTOP = frozenset({"desktop_observe", "desktop_screenshot", "desktop_batch", "desktop_action",
+_DESKTOP = frozenset({"desktop_observe", "desktop_batch", "desktop_action",
                       "desktop_terminal", "desktop_windows"})
 _HTTP_PORT = 23848
 _ERROR_TEXT = "The operation failed without releasing diagnostic data."
@@ -68,9 +69,9 @@ class _Rejected(Exception):
 
 
 class _Reply(ToolResult):
-    def __init__(self, content: list[types.ContentBlock], structured: dict | None, *, error: bool = False):
-        super().__init__(content=content, structured_content=structured)
-        self.error = error
+    def __init__(self, data: dict, image: types.ImageContent | None = None):
+        # Passing None here makes FastMCP synthesize a duplicate text block.
+        super().__init__(content=[] if image is None else [image], structured_content=data)
 
 
 def _tool(*, read: bool, destructive: bool, repeat: bool, open_world: bool):
@@ -95,13 +96,6 @@ def _scrubber(*, desktop: bool = False) -> ResultScrubber:
     return ResultScrubber(_get_vault().redact_text, desktop_output=desktop)
 
 
-def _object_result(data: dict, *, error: bool = False) -> _Reply:
-    # Fixed errors remain available even when the vault is unreadable. Success
-    # results are verified as a whole at the wire handler before release.
-    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    return _Reply([types.TextContent(type="text", text=text)], data, error=error)
-
-
 def _state_result(*, with_status_details: bool = False) -> _Reply:
     data = gate.status()
     if with_status_details:
@@ -112,7 +106,7 @@ def _state_result(*, with_status_details: bool = False) -> _Reply:
             data["reason"], _ = _scrubber().encode(data["reason"])
         except Exception:
             data["reason"] = None  # Fail closed without hiding the gate state.
-    return _object_result(data)
+    return _Reply(data)
 
 
 def _vault_result(data: dict, *, capture: bool = False, listing: bool = False) -> _Reply:
@@ -122,28 +116,26 @@ def _vault_result(data: dict, *, capture: bool = False, listing: bool = False) -
     scrub.check()
 
     def entry(row: dict) -> dict:
-        result = {}
-        for key in ("name", "service", "length", "last4", "created_at", "updated_at"):
-            value = row.get(key)
-            if isinstance(value, str):
-                result[key], _ = scrub.encode(value)
-            elif key == "length" and type(value) is int:
-                result[key] = value  # Approved metadata, not arbitrary upstream numbers.
-        return result
+        fields = ("name", "service", "last4", "created_at", "updated_at")
+        if (not isinstance(row, dict) or not all(isinstance(row.get(key), str) for key in fields)
+                or type(row.get("length")) is not int or not 0 < row["length"] <= 65_536
+                or len(row["last4"]) != 4 or (row["length"] < 12 and row["last4"] != "****")):
+            raise UnsafeOutput("Invalid vault metadata.")
+        return {"length": row["length"], **{key: scrub.encode(row[key])[0] for key in fields}}
 
     clean = {"ok": True}
     if capture:
         clean.update(entry(data))
     elif listing:
         clean["entries"] = [entry(row) for row in data["entries"]]
-    return _object_result(clean)
+    return _Reply(clean)
 
 
 def _error_result(code: str, message: str) -> types.CallToolResult:
     # These codes/messages are constants, never exception text or echoes. The
     # fixed denial remains available even if the local vault cannot be read.
-    reply = _object_result({"ok": False, "code": code, "message": message}, error=True)
-    return types.CallToolResult(content=reply.content, structuredContent=reply.structured_content, isError=True)
+    return types.CallToolResult(content=[types.TextContent(type="text", text=message)],
+                                structuredContent={"ok": False, "code": code}, isError=True)
 
 
 def _invalid() -> _Rejected:
@@ -174,19 +166,6 @@ def _png(block: dict, capture: dict, hwnd: str) -> types.ImageContent:
     return types.ImageContent(type="image", mimeType="image/png", data=base64.b64encode(png).decode("ascii"))
 
 
-def _window_listing(data: Any) -> dict:
-    if not isinstance(data, dict) or not isinstance(data.get("visibleWindows"), list):
-        raise _Rejected("UPSTREAM_OUTPUT_BLOCKED", "Desktop service did not return a window listing.")
-
-    def row(value: dict) -> dict:
-        return {key: value[key] for key in ("hwnd", "title", "processName") if key in value}
-
-    clean = {"visibleWindows": [row(value) for value in data["visibleWindows"] if isinstance(value, dict)]}
-    if isinstance(data.get("focusedWindow"), dict):
-        clean["focusedWindow"] = row(data["focusedWindow"])
-    return clean
-
-
 def _upstream_failed(value: Any) -> bool:
     if not isinstance(value, dict):
         return False
@@ -196,64 +175,48 @@ def _upstream_failed(value: Any) -> bool:
     return isinstance(rows, list) and any(_upstream_failed(row) for row in rows)
 
 
-def _upstream_result(reply: DesktopReply, *, image_hwnd: str | None, windows_only: bool = False) -> _Reply:
+def _upstream_result(reply: DesktopReply, tool: str, params: dict) -> _Reply:
     raw = reply.result
     if raw.get("isError") is True:
         raise _Rejected("UPSTREAM_ERROR", "Desktop service reported an operation failure.")
     scrub = _scrubber(desktop=True)
     scrub.check()
-    structured = None
     sources = []
     if reply.structured_source is not None:
-        structured = scrub.parse_text(reply.structured_source, json_only=True)
-        sources.append(structured)
+        sources.append(scrub.parse_text(reply.structured_source, json_only=True))
     for block in raw["content"]:
         if block["type"] == "text":
             sources.append(scrub.parse_text(block["text"]))
     if any(_upstream_failed(value) for value in sources):
         raise _Rejected("UPSTREAM_ERROR", "Desktop service reported an operation failure.")
 
-    if image_hwnd is not None:
+    media = [part for part in raw["content"] if part["type"] != "text"]
+    if tool == "screenshot" and params["detail"] == "image" and not gate.active:
         captures = [value for value in sources if isinstance(value, dict) and "capture" in value]
-        blocks = [part for part in raw["content"] if part["type"] == "image"]
-        if (len(captures) != 1 or len(blocks) != 1 or not isinstance(capture := captures[0]["capture"], dict)
+        if (len(captures) != 1 or len(media) != 1 or media[0]["type"] != "image"
+                or not isinstance(capture := captures[0]["capture"], dict)
+                or "captureId" in capture or "uri" in capture
                 or any(isinstance(item, dict) and isinstance(item.get("hints"), dict)
                        and item["hints"].get("captureBlocked") for item in sources)):
             raise UnsafeOutput("Desktop capture could not be verified.")
-        image = _png(blocks[0], capture, image_hwnd)
-        window = {"hwnd": image_hwnd}
+        # Pixels are unredacted. Rebuild only the requested inline PNG; no
+        # upstream references, free text, indexes or image annotations.
+        image = _png(media[0], capture, params["hwnd"])
+        window = {"hwnd": params["hwnd"]}
         if isinstance(title := capture["window"].get("title"), str):
-            window["title"], _ = scrub.encode(title)
+            window["title"] = title
         metadata = {"capture": {"window": window, "width": capture["width"], "height": capture["height"],
-                                "mimeType": "image/png", "captureSource": capture["captureSource"]}}
-        text = scrub.render(metadata)
-        return _Reply([types.TextContent(type="text", text=text), image], None)
+                                "captureSource": capture["captureSource"]}}
+        return _Reply(scrub.approved(metadata), image)
 
-    def safe(value: Any) -> tuple[Any, str]:
-        if windows_only:
-            value = _window_listing(value)
-        if isinstance(value, str):
-            value = {"text": value}
-        return scrub.encode(value)
-
-    content: list[types.ContentBlock] = []
-    if structured is not None:
-        structured, text = safe(structured)
-        if structured is not None:
-            content.append(types.TextContent(type="text", text=text))
-    for value in sources[1 if reply.structured_source is not None else 0:]:
-        if windows_only and (not isinstance(value, dict) or "visibleWindows" not in value):
-            continue
-        clean, text = safe(value)
-        if clean is not None and (not isinstance(clean, (dict, list)) or clean):
-            if all(item.text != text for item in content):
-                content.append(types.TextContent(type="text", text=text))
-    if not content:
-        raise UnsafeOutput("Desktop service did not return safe output.")
-    return _Reply(content, structured)
+    if media or not sources or (tool in {NATIVE_TOOL, NATIVE_WINDOWS} and raw["content"]):
+        raise UnsafeOutput("Unexpected desktop content.")
+    # The pinned desktop handlers return their primary object first. Only
+    # consume an approved shape, never append advisory/diagnostic blocks.
+    return _Reply(scrub.approved(project(tool, params, sources[0], scrub)))
 
 
-async def _desktop(tool: str, params: dict, *, allow_image: bool = False, windows_only: bool = False) -> _Reply:
+async def _desktop(tool: str, params: dict) -> _Reply:
     # All desktop routes also preflight before argument validation at the MCP boundary.
     if gate.active:
         raise _Rejected("BLIND_MODE_ACTIVE", BLIND_MODE_ACTIVE)
@@ -271,16 +234,7 @@ async def _desktop(tool: str, params: dict, *, allow_image: bool = False, window
         raise
     except UpstreamError:
         raise _Rejected("UPSTREAM_ERROR", "Desktop service could not complete the request.") from None
-    if tool == NATIVE_TOOL:
-        structured = raw.result.get("structuredContent")
-        if (not isinstance(structured, dict) or not isinstance(proof := structured.get("provenance"), dict)
-                or proof.get("engine") != "rust-uia" or proof.get("fresh") is not True
-                or not isinstance(window := structured.get("window"), dict) or window.get("hwnd") != params["hwnd"]
-                or not isinstance(structured.get("elements"), list) or not structured["elements"]
-                or raw.result["content"]):
-            raise _Rejected("UPSTREAM_ERROR", "Native UIA read could not be verified.")
-    return _upstream_result(raw, image_hwnd=params["hwnd"] if allow_image and not gate.active else None,
-                            windows_only=windows_only)
+    return _upstream_result(raw, tool, params)
 
 
 def _hwnd(value: Any) -> str:
@@ -421,25 +375,15 @@ _MACRO = {"focus_window": _focus, "keyboard": _keyboard, "click_element": _click
 
 @_tool(read=True, destructive=False, repeat=True, open_world=True)
 async def desktop_observe(hwnd: str, mode: str = "text") -> _Reply:
-    """Observe one decimal HWND. Text requires a fresh Rust UIA read; no cache or fallback. Explicit alternatives: ocr, image."""
+    """Observe a decimal HWND: fresh Rust UIA text (default), ocr, or image (unredacted inline PNG). Never use for sensitive UI."""
+    target = _native_params(hwnd)
     if mode == "text":
-        return await _desktop(NATIVE_TOOL, _native_params(hwnd))
+        return await _desktop(NATIVE_TOOL, target)
     if mode == "ocr":
-        return await _desktop("screenshot", {"hwnd": _hwnd(hwnd), "detail": "ocr", "ocrFallback": "never"})
+        return await _desktop("screenshot", {**target, "detail": "ocr", "ocrFallback": "never"})
     if mode == "image":
-        return await _screenshot(hwnd)
+        return await _desktop("screenshot", {**target, "detail": "image", "mode": "background", "confirmImage": True})
     raise _invalid()
-
-
-async def _screenshot(hwnd: str) -> _Reply:
-    return await _desktop("screenshot", {"hwnd": _hwnd(hwnd), "detail": "image", "mode": "background",
-                                         "confirmImage": True}, allow_image=True)
-
-
-@_tool(read=True, destructive=False, repeat=True, open_world=True)
-async def desktop_screenshot(hwnd: str = "") -> _Reply:
-    """Explicitly request inline PNG of one decimal HWND. Never use for sensitive UI; provide hwnd."""
-    return await _screenshot(hwnd)
 
 
 @_tool(read=False, destructive=True, repeat=False, open_world=True)
@@ -478,14 +422,12 @@ async def desktop_batch(steps: list[dict]) -> _Reply:
             else:
                 reply = await _desktop(tool, params)
             data = reply.structured_content
-            if data is None:
-                data = [json.loads(part.text) for part in reply.content]
         row = {"step": i, "tool": tool, "ok": True, "result": data}
         size += len(json.dumps(row, ensure_ascii=True))
         if size > 16 * 1024 * 1024:
             raise UnsafeOutput("Batch result exceeded the output limit.")
         rows.append(row)
-    return _object_result({"steps_total": len(rows), "steps_completed": len(rows), "results": rows})
+    return _Reply({"steps_total": len(rows), "steps_completed": len(rows), "results": rows})
 
 
 async def _windows(params: dict) -> _Reply:
@@ -493,7 +435,7 @@ async def _windows(params: dict) -> _Reply:
     action = params.get("action", "list")
     rest = {key: value for key, value in params.items() if key != "action"}
     if action == "list":
-        return await _desktop("desktop_state", _empty(rest), windows_only=True)
+        return await _desktop(NATIVE_WINDOWS, _empty(rest))
     if action == "focus":
         return await _desktop("focus_window", _focus(rest))
     return await _desktop("window_dock", _dock(params))
@@ -612,11 +554,8 @@ async def _call_tool(request: types.CallToolRequest) -> types.ServerResult:
             if tool is None:
                 raise _Rejected("UNKNOWN_TOOL", "Unknown tool.")
             reply = await tool.run(request.params.arguments or {})
-            result = types.CallToolResult(content=reply.content, structuredContent=reply.structured_content,
-                                          isError=reply.error)
-            # Verify both emitted JSON spellings, including the exact escaped
-            # text-block representation and structured form. If a secret
-            # spans syntax, drop the result instead of editing the envelope.
+            result = types.CallToolResult(content=reply.content, structuredContent=reply.structured_content)
+            # Verify both JSON spellings; never substitute into an envelope.
             state_only = name in {"blind_mode_enter", "blind_mode_exit", "blind_mode_status"}
             if not state_only or result.structuredContent["reason"] is not None:
                 try:
@@ -628,9 +567,7 @@ async def _call_tool(request: types.CallToolRequest) -> types.ServerResult:
                         raise
                     # Never hide the actual lock state or audit counter when
                     # a user-supplied reason cannot safely be published.
-                    reply = _object_result({**result.structuredContent, "reason": None})
-                    result = types.CallToolResult(content=reply.content, structuredContent=reply.structured_content,
-                                                  isError=False)
+                    result = types.CallToolResult(content=[], structuredContent={**result.structuredContent, "reason": None})
         except EnvRecoveryIncomplete:
             result = _error_result("ENV_RECOVERY_INCOMPLETE",
                                    "Env export failed and destination recovery could not be verified.")

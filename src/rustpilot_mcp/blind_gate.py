@@ -14,7 +14,7 @@ from typing import Any
 import anyio
 
 BLIND_MODE_ACTIVE = (
-    "BLIND_MODE_ACTIVE: Screenshots and image reads are blocked while handling secrets. "
+    "All desktop operations are blocked while handling secrets. "
     "Finish vault capture and call blind_mode_exit first."
 )
 
@@ -231,6 +231,23 @@ class ResultScrubber:
         if clean is _OMIT:
             clean = None
         return clean, self.render(clean)
+
+    def approved(self, value: Any) -> Any:
+        """Scrub the typed projection without dropping fields or changing types.
+
+        Only for fixed-key data assembled by the aggregator. Numeric and
+        syntax-spanning matches are checked on the complete outgoing result.
+        """
+        if isinstance(value, dict):
+            return {key: self.approved(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self.approved(item) for item in value]
+        if isinstance(value, str):
+            clean = self._text(value, 0)
+            if clean is _OMIT:
+                raise UnsafeOutput("Unsafe desktop field.")
+            return clean
+        return value
 
     def _text(self, text: str, depth: int, *, key: bool = False) -> str | object:
         # The scalar itself can be the complete stored JSON secret (e.g. a

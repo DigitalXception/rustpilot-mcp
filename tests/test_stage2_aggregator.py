@@ -28,7 +28,7 @@ from stage2_live_support import (
     clipboard_empty, clipboard_history_flags, contended_replacement_format, edit_value,
     focus_notepad_editor, hold_clipboard,
     notepad, notepad_has_focus, objects, pin_test_file, require, scratch_title,
-    stage_oversized_clipboard, strict_json, threaded_clipboard_hold, tool, walk,
+    stage_oversized_clipboard, threaded_clipboard_hold, tool, walk,
 )
 from test_stage1_desktop_touch import (
     POWERSHELL, ROOT, SCRATCH_BUTTON, SCRATCH_LABEL, scratch, scratch_console, user32, window_pid,
@@ -44,7 +44,6 @@ TOOL_CONTRACT = {
                                    'title': ('string', ''), 'corner': ('string', ''),
                                    'width': ('integer', 0), 'height': ('integer', 0)}),
     'desktop_batch': ('FTFT', {'steps': ('array', REQUIRED)}),
-    'desktop_screenshot': ('TFTT', {'hwnd': ('string', '')}),
     'desktop_terminal': ('FTFT', {'command': ('string', REQUIRED), 'pane_id': ('string', REQUIRED),
                                     'pattern': ('string', 'RUSTPILOT_DONE')}),
     'blind_mode_enter': ('FFTF', {'reason': ('string', REQUIRED)}),
@@ -91,13 +90,9 @@ def payload(frame):
         known = (*FIXED_FAILURES, 'INVALID_ARGUMENTS', 'OPERATION_FAILED', 'UPSTREAM_ERROR', 'BLIND_MODE_ACTIVE',
                  'DESKTOP_STATE_UNCERTAIN', 'UPSTREAM_OUTPUT_BLOCKED', 'OUTPUT_BLOCKED', 'UNKNOWN_TOOL')
         raise AuditFailure(f'MCP tool error: {code}' if code in known else 'MCP tool returned an unexpected error')
-    if isinstance(result.get('structuredContent'), dict):
-        return result['structuredContent']
-    candidates = list(objects(result.get('content', [])))
-    for item in candidates:
-        if not {'type', 'text'} <= item.keys():
-            return item
-    raise AuditFailure('Missing JSON tool payload')
+    require(isinstance(result.get('structuredContent'), dict) and result.get('content') == [],
+            'Expected exactly one structured payload and empty content')
+    return result['structuredContent']
 
 
 def is_tool_error(frame):
@@ -109,7 +104,7 @@ def is_tool_error(frame):
 
 def assert_fixed_failure(frame, label, *, code='VAULT_ERROR'):
     assert_no_images(frame)
-    expected = {'ok': False, 'code': code, 'message': FIXED_FAILURES[code]}
+    expected = {'ok': False, 'code': code}
     result = frame.get('result', {})
     require(frame.keys() == {'jsonrpc', 'id', 'result'} and isinstance(result, dict)
             and result.keys() == {'isError', 'structuredContent', 'content'}
@@ -118,7 +113,7 @@ def assert_fixed_failure(frame, label, *, code='VAULT_ERROR'):
     parts = result['content']
     require(isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict)
             and parts[0].keys() == {'type', 'text'} and parts[0]['type'] == 'text'
-            and strict_json(parts[0]['text']) == expected,
+            and parts[0]['text'] == FIXED_FAILURES[code],
             f'Unexpected rendered error or diagnostic content for {label}')
 
 
@@ -151,8 +146,9 @@ def assert_scoped_png(frame, hwnd, title):
     contents = result.get('content', [])
     require(result.get('isError') is not True and isinstance(contents, list) and contents,
             'Scoped screenshot did not return MCP content')
-    require(all(item.get('type') in ('text', 'image') for item in contents),
-            'Scoped screenshot returned a non-text, non-image attachment')
+    require(len(contents) == 1 and isinstance(result.get('structuredContent'), dict)
+            and result['structuredContent'].keys() == {'capture'},
+            'Capture must have exactly one image and one structured metadata object')
     images = [item for item in contents if item.get('type') == 'image']
     require(len(images) == 1 and images[0].get('mimeType') == 'image/png',
             'Scoped screenshot did not return exactly one inline PNG')
@@ -175,7 +171,7 @@ def assert_scoped_png(frame, hwnd, title):
     require(pos == len(png) and b'IDAT' in chunks and chunks[-1:] == [b'IEND'] and width > 0 and height > 0,
             'Scoped PNG is incomplete or empty')
     metadata = [node['capture'] for node in objects(result) if isinstance(node.get('capture'), dict)]
-    require(metadata and all(item.get('window', {}).get('hwnd') == str(hwnd)
+    require(len(metadata) == 1 and all(item.get('window', {}).get('hwnd') == str(hwnd)
                              and item['window'].get('title') == title
                              and item.get('captureSource') in ('wgc', 'printwindow')
                              and (item.get('width'), item.get('height')) == (width, height) for item in metadata),
@@ -302,6 +298,8 @@ class Live(unittest.TestCase):
         return original
 
     def count(self, raw):
+        if len(raw) > 8000 and not self._testMethodName.startswith('test_T14'):
+            print(f'FLAG: MCP response exceeds 8000 bytes: {len(raw)} B', flush=True)
         self.received += len(raw)
         self.chars += len(raw.decode('utf-8', errors='replace'))
 
@@ -408,7 +406,7 @@ class Live(unittest.TestCase):
             params = {'cursor': cursor}
         else:
             raise AuditFailure('Discovery pagination did not finish')
-        require(len(names) == 15 and set(names) == TOOL_CONTRACT.keys(), 'Discovery manifest is not the exact 15 allowed tools')
+        require(len(names) == 14 and set(names) == TOOL_CONTRACT.keys(), 'Discovery manifest is not the exact 14 allowed tools')
         require(self.received < 32000, 'Initialization plus discovery exceeded the 32000-byte limit')
         print(f'T8 byte reduction vs Stage 1 (210883 B): {1 - self.received / 210883:.2%}', flush=True)
 
@@ -669,7 +667,7 @@ class Live(unittest.TestCase):
         self.clipboard()
         with scratch() as (hwnd, _, title), scratch_console() as (pane, _):
             initial = self.dispatch_count(active=False)
-            frame = self.mcp.request(*tool('desktop_screenshot', hwnd=str(hwnd)))
+            frame = self.mcp.request(*tool('desktop_observe', hwnd=str(hwnd), mode='image'))
             assert_scoped_png(frame, hwnd, title)
             calibrated = self.dispatch_count(active=False)
             require(calibrated == initial + 1, 'Transport count did not increment once for the allowed scoped PNG')
@@ -683,9 +681,9 @@ class Live(unittest.TestCase):
             scoped_image = {'hwnd': str(hwnd), 'detail': 'image', 'mode': 'background', 'confirmImage': True}
             image_step = {'tool': 'screenshot', 'params': scoped_image}
             probes = [
-                ('direct screenshot', tool('desktop_screenshot')),
-                ('image observe alias', tool('desktop_observe', hwnd=str(hwnd), mode='image')),
-                ('OCR observe alias', tool('desktop_observe', hwnd=str(hwnd), mode='ocr')),
+                ('retired screenshot alias', tool('desktop_screenshot')),
+                ('image observe', tool('desktop_observe', hwnd=str(hwnd), mode='image')),
+                ('OCR observe', tool('desktop_observe', hwnd=str(hwnd), mode='ocr')),
                 ('text on image-capable route', tool('desktop_observe', hwnd=str(hwnd), mode='text')),
                 ('unknown direct route', tool('stage2_unknown')),
                 ('unprefixed screenshot alias', tool('screenshot', **scoped_image)),
@@ -798,9 +796,7 @@ class Live(unittest.TestCase):
                 frame = self.mcp.request(*tool('desktop_observe', hwnd=str(hwnd), mode='text'))
                 assert_no_images(frame)
                 assert_observation(payload(frame), hwnd, f'[REDACTED:{name}]')
-                parts = frame['result'].get('content', [])
-                require(any(item.get('type') == 'text' and f'[REDACTED:{name}]' in item.get('text', '')
-                            for item in parts), 'Rendered MCP text omitted the JSON-title redaction marker')
+                require(frame['result']['content'] == [], 'UIA data was duplicated as MCP text')
         finally:
             require(self.local_vault_call('vault_delete', name).get('ok') is True,
                     'Could not delete the JSON secret after the audit')

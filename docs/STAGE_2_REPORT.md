@@ -28,14 +28,15 @@ Choose one aggregator transport. Stdio is the default; configure the trusted MCP
 
 The HTTP endpoint requires the literal loopback Host, exact `/mcp` path, and the configured `Authorization: Bearer …` on every request; it does not redirect or trust forwarded-proxy headers. MCP `POST` uses `Content-Type: application/json` and `Accept: application/json, text/event-stream`; send `initialize`, then `notifications/initialized`, and carry the returned `Mcp-Session-Id` and negotiated `Mcp-Protocol-Version` on subsequent requests. Keep authorization and session IDs out of logs. Do not point clients at port `23847`: the aggregator reserves it without listening and refuses startup if occupied. Stopping the aggregator closes its owned child pipes.
 
-## Exact public tools and annotations
+## Current public tools and annotations (14)
+
+Success data lives in `structuredContent` only; `content` is empty except for the single requested image. Errors carry `isError: true`, structured `{ok: false, code}` and one fixed human-readable text block. The redundant `desktop_screenshot` alias is no longer registered; use `desktop_observe` with explicit image mode. See [capture retention and response policy](STAGE_2_BOUNDARY.md#capture-retention-and-response-policy).
 
 `R/D/I/O` = `readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`. Annotations describe the full tool, not the behavior of an individual action, and do not grant approval.
 
 | Tool and arguments | R/D/I/O | Behavior and limits |
 | --- | --- | --- |
-| `desktop_observe(hwnd, mode="text")` | `T/F/T/T` | One decimal HWND. Text requires fresh Rust UIA with no cache or fallback; `ocr` and `image` are explicit alternatives outside blind mode. No global diff. |
-| `desktop_screenshot(hwnd="")` | `T/F/T/T` | Explicit, background, HWND-scoped inline PNG outside blind mode. The aggregator verifies the requested window and decodes and rebuilds the PNG. The default permits an argument-free blind denial; capture requires a valid HWND. |
+| `desktop_observe(hwnd, mode="text")` | `T/F/T/T` | One decimal HWND. Text requires fresh Rust UIA with no cache or fallback. Explicit `ocr` returns words, not pixels. Explicit `image` returns a verified background inline PNG with **unredacted pixels**. No global diff. |
 | `desktop_batch(steps)` | `F/T/F/T` | 1–50 `{tool, params}` steps, prevalidated as a whole, stop on error, no nesting. Text steps use the fresh Rust reader under the batch's gate; other batches use one upstream `run_macro`. |
 | `desktop_action(action, params)` | `F/T/F/T` | Targeted `click`, `type`, `hotkey`, `scroll`, or `window`; see inputs below. |
 | `desktop_terminal(command, pane_id, pattern="RUSTPILOT_DONE")` | `F/T/F/T` | Classic console decimal HWND; background keystrokes without clipboard, upstream UIA output (may use PowerShell UIA; no OCR output), pattern completion, 30-second limit. Not a fresh Rust-only route. |
@@ -78,7 +79,7 @@ The HTTP endpoint requires the literal loopback Host, exact `/mcp` path, and the
 
 The owned process listened on `127.0.0.1:23848` with an isolated `RUSTPILOT_VAULT_PATH`. A real HTTP client negotiated MCP `2025-11-25` and used only initialization, `tools/list`, and `blind_mode_status`. Discovery returned exactly 15 tools with all four annotations: 6,385 JSON-RPC body bytes, or 7,369 B including initialization, below 32,000 B. The status was inactive with `upstream_dispatch_count=0` and `clipboard_cleanup_pending=false`. The owned process was stopped. These HTTP body counts do not include stdio line endings.
 
-Use `tests/test_stage2_boundary.py` for the current inert local transport fixture. It does not inspect or reuse any prior raw runner or the actual tunnel.
+Use `tests/test_stage2_boundary.py` and `tests/test_stage2_payload.py` for the current inert local transport fixture. It does not inspect or reuse any prior raw runner or the actual tunnel.
 
 ## Reproduce the opt-in live gate
 

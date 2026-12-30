@@ -20,4 +20,4 @@ dependencies = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-rustpilot_mcp = ["native_observe.mjs"]
+rustpilot_mcp = ["native_observe.mjs", "capture_guard.mjs", "no_capture_cache.mjs"]

@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 from contextlib import ExitStack, contextmanager
@@ -18,12 +19,14 @@ from .blind_gate import STRICT_JSON
 
 RELEASE_VERSION = "2.4.6"
 NATIVE_TOOL = "native_uia_observe"
+NATIVE_WINDOWS = "native_windows"
 LEGACY_PORT = 23847
+_CALL_TIMEOUT = 40
 _PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26")
 _MAX_REPLY = 16 * 1024 * 1024
 _UPSTREAM_TOOLS = frozenset({
     "screenshot", "run_macro", "click_element", "keyboard", "scroll",
-    "focus_window", "desktop_state", "window_dock", "terminal", NATIVE_TOOL,
+    "focus_window", "desktop_state", "window_dock", "terminal", NATIVE_TOOL, NATIVE_WINDOWS,
 })
 
 
@@ -39,7 +42,7 @@ class _RemoteError(UpstreamError):
     """The upstream acknowledged the request with a JSON-RPC error."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class DesktopReply:
     result: dict[str, Any]
     structured_source: str | None = None
@@ -152,7 +155,10 @@ def _desktop_command(native: bool):
         module = root / "dist" / "engine" / "native-engine.js"
         command = [node, str(Path(__file__).with_name("native_observe.mjs")), str(module)]
     else:
-        command = [node, str(entry)]  # Verified v2.4.6 default: stdio, no HTTP.
+        # All image emitters in the reviewed release import the same disk
+        # cache. Disable it before importing index.js, including for macros.
+        guard = Path(__file__).with_name("capture_guard.mjs").as_uri()
+        command = [node, "--import", guard, str(entry)]  # Default stdio only.
     # No Node injection flags, upstream mode/diagnostics switches, app
     # credentials, or aggregator HTTP credential in either child environment.
     allowed = {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATH", "PATHEXT",
@@ -162,14 +168,15 @@ def _desktop_command(native: bool):
     env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
     # No upstream key-locker subsystem in this deployment; all secret actions
     # belong to the aggregator. Don't persist backend diagnostic frames.
-    env.update(DESKTOP_TOUCH_DISABLE_KEY_LOCKER="1", DESKTOP_TOUCH_DIAGNOSTIC_LOG_DISABLE="1")
+    env.update(DESKTOP_TOUCH_DISABLE_KEY_LOCKER="1", DESKTOP_TOUCH_DIAGNOSTIC_LOG_DISABLE="1",
+               DESKTOP_TOUCH_DISABLE_DIRTY_RECTS="1", DESKTOP_TOUCH_MEMORY_PERSIST="0")
     return command, root, env
 
 
 class _StdioSession:
     def __init__(self) -> None:
         self.proc: anyio.abc.Process | None = None
-        self.home: tempfile.TemporaryDirectory | None = None
+        self.home: tuple[Path, os.stat_result] | None = None
         self.pending = bytearray()
         self.next_id = 0
 
@@ -196,31 +203,39 @@ class _StdioSession:
                 return result
 
     async def aclose(self) -> None:
-        try:
-            await self._close_process()
-        finally:
-            if self.home is not None:
-                self.home.cleanup()
-                self.home = None
+        with anyio.CancelScope(shield=True):
+            try:
+                await self._close_process()
+            finally:
+                # Never recursively delete a tree, follow a replacement, or
+                # scavenge old directories by name. This home must stay empty.
+                if self.home is not None:
+                    directory, original = self.home
+                    current = directory.lstat()
+                    if (not os.path.samestat(original, current) or not stat.S_ISDIR(current.st_mode)
+                            or getattr(current, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                        raise UpstreamError("Desktop storage identity changed.")
+                    directory.rmdir()
+                    self.home = None
 
     async def _close_process(self) -> None:
         proc, self.proc = self.proc, None
         self.pending.clear()
         if proc is None:
             return
-        with anyio.CancelScope(shield=True):
-            try:
-                await proc.stdin.aclose()  # The upstream handles EOF and drains.
-            except (anyio.ClosedResourceError, anyio.BrokenResourceError):
-                pass
-            # Drain, don't log, in case shutdown writes a reply that wasn't consumed.
+        try:
+            # Bound the entire EOF/drain sequence, including closing stdin.
+            # Discard unconsumed replies without decoding or logging them.
             with anyio.move_on_after(3):
                 try:
+                    await proc.stdin.aclose()
                     async for _ in proc.stdout:
                         pass
-                except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                except (anyio.ClosedResourceError, anyio.BrokenResourceError, BrokenPipeError, ConnectionResetError):
                     pass
                 await proc.wait()
+        finally:
+            # A pipe error must not strand the capture process.
             if proc.returncode is None:
                 try:
                     proc.kill()
@@ -240,16 +255,17 @@ class DesktopClient:
     def dispatch_count(self) -> int:
         return self._dispatch_count
 
-    async def _session(self, native: bool) -> _StdioSession:
-        if (old := self._sessions.get(native)) is not None:
+    async def _session(self, native: bool, *, disposable: bool) -> _StdioSession:
+        if not disposable and (old := self._sessions.get(native)) is not None:
             return old
         session = _StdioSession()
         try:
             with anyio.fail_after(12):
                 command, root, env = _desktop_command(native)
                 if not native:
-                    session.home = tempfile.TemporaryDirectory(prefix="rustpilot-desktop-", ignore_cleanup_errors=True)
-                    env["DESKTOP_TOUCH_MCP_HOME"] = session.home.name
+                    directory = Path(tempfile.mkdtemp(prefix="rustpilot-desktop-"))
+                    session.home = directory, directory.lstat()
+                    env["DESKTOP_TOUCH_MCP_HOME"] = str(directory)
                 session.proc = await anyio.open_process(
                     command, cwd=root, env=env, stderr=subprocess.DEVNULL,
                     creationflags=subprocess.CREATE_NO_WINDOW,
@@ -269,23 +285,35 @@ class DesktopClient:
                     raise UpstreamError("Incompatible desktop protocol or capability.")
                 await session.send("notifications/initialized", {}, request=False)
         except BaseException:
-            await session.aclose()
+            await self._retire(session)
             raise
-        self._sessions[native] = session
+        if not disposable:
+            self._sessions[native] = session
         return session
+
+    @staticmethod
+    async def _retire(session: _StdioSession) -> None:
+        try:
+            await session.aclose()
+        except Exception:
+            raise DispatchUncertain("Desktop cleanup could not be verified.") from None
 
     async def call(self, tool: str, params: dict[str, Any]) -> DesktopReply:
         if tool not in _UPSTREAM_TOOLS:
             raise UpstreamError("Unsupported desktop operation.")
+        # Explicit image and OCR calls never share a process or retained
+        # buffers with the next operation. No retries, even on a lost reply.
+        disposable = tool == "screenshot"
         try:
-            session = await self._session(tool == NATIVE_TOOL)
+            session = await self._session(tool in {NATIVE_TOOL, NATIVE_WINDOWS}, disposable=disposable)
+        except DispatchUncertain:
+            raise
         except Exception:
             raise UpstreamError("Desktop service unavailable.") from None
-        if session.proc.returncode is not None:
-            # Never automatically replace a prior session or replay operations.
-            raise UpstreamError("Desktop service unavailable.")
         try:
-            with anyio.fail_after(40):
+            if session.proc.returncode is not None:
+                raise UpstreamError("Desktop service unavailable.")
+            with anyio.fail_after(_CALL_TIMEOUT):
                 self._dispatch_count += 1
                 req = await session.send("tools/call", {"name": tool, "arguments": params})
                 return await session.reply(req, tool_reply=True)
@@ -294,6 +322,9 @@ class DesktopClient:
         except Exception:
             # A lost or invalid response does not prove the operation stopped.
             raise DispatchUncertain("Desktop operation completion is unknown.") from None
+        finally:
+            if disposable:
+                await self._retire(session)
 
     async def aclose(self) -> None:
         # Attempt both cleanups even if one child closes its pipes unexpectedly.

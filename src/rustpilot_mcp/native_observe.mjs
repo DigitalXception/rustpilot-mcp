@@ -1,5 +1,5 @@
-// Private MCP child. Import only the pinned native binding, never the cache,
-// desktop-touch UIA bridge, a browser/OCR lane, or a subprocess fallback.
+// Private MCP child. Use the pinned native binding and (for window lists)
+// its Win32 enumerator, never the desktop-touch UIA bridge or OCR fallback.
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 
@@ -12,25 +12,44 @@ try {
 const available = ['uiaGetElements', 'uiaEngineEvidence', 'win32GetWindowThreadProcessId',
     'win32GetProcessIdentity'].every(key => typeof native?.[key] === 'function');
 
-function identity(hwnd) {
+function processOf(hwnd) {
     const { processId, threadId } = native.win32GetWindowThreadProcessId(BigInt(hwnd));
     if (!processId || !threadId) throw new Error();
     const { pid, processStartTimeMs, processName } = native.win32GetProcessIdentity(processId);
     if (pid !== processId || !Number.isFinite(processStartTimeMs) || processStartTimeMs <= 0
             || typeof processName !== 'string' || !processName
             || /^key-locker(?:\.exe)?$/i.test(processName)) throw new Error();
-    return `${processId}:${threadId}:${processStartTimeMs}`;
+    return { id: `${processId}:${threadId}:${processStartTimeMs}`, processName };
+}
+
+async function windows() {
+    // desktop_state.visibleWindows in 2.4.6 is just a count. Don't use
+    // desktop_discover to enumerate HWNDs: that also observes UI content.
+    const url = new URL('./win32.js', pathToFileURL(process.argv[2]));
+    const { enumWindowsInZOrder } = await import(url.href);
+    const visibleWindows = [];
+    let focusedWindow;
+    for (const win of enumWindowsInZOrder()) {
+        if (win.isCloaked || win.isMinimized) continue;
+        const hwnd = String(win.hwnd);
+        try {
+            const row = { hwnd, title: win.title, processName: processOf(hwnd).processName };
+            visibleWindows.push(row);
+            if (win.isActive) focusedWindow = row;
+        } catch { /* Never identify an excluded or unverifiable window. */ }
+    }
+    return { visibleWindows, focusedWindow };
 }
 
 async function observe(hwnd) {
     if (!available || typeof hwnd !== 'string' || !/^[1-9][0-9]{0,19}$/.test(hwnd)
             || BigInt(hwnd) >= 2n ** 64n) throw new Error();
-    const expected = identity(hwnd);
+    const expected = processOf(hwnd).id;
     const before = native.uiaEngineEvidence();
     const tree = await native.uiaGetElements({ hwnd, windowTitle: '', maxDepth: 8, maxElements: 120,
         fetchValues: false, readBodyText: false });
     const after = native.uiaEngineEvidence();
-    if (identity(hwnd) !== expected || after.uiaCoreLoaded !== true
+    if (processOf(hwnd).id !== expected || after.uiaCoreLoaded !== true
             || !['tasksSent', 'tasksDone'].every(k => Number.isSafeInteger(before[k])
                 && Number.isSafeInteger(after[k]) && after[k] > before[k])
             || tree?.windowHwnd !== hwnd || typeof tree.windowTitle !== 'string'
@@ -55,9 +74,11 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
         phase = 1;
     } else if (phase === 1 && msg.method === 'notifications/initialized' && msg.id === undefined) {
         phase = 2;
-    } else if (phase === 2 && msg.method === 'tools/call' && msg.params?.name === 'native_uia_observe') {
+    } else if (phase === 2 && msg.method === 'tools/call'
+            && ['native_uia_observe', 'native_windows'].includes(msg.params?.name)) {
         try {
-            send({ result: { content: [], structuredContent: await observe(msg.params.arguments?.hwnd) } });
+            const data = msg.params.name === 'native_windows' ? await windows() : await observe(msg.params.arguments?.hwnd);
+            send({ result: { content: [], structuredContent: data } });
         } catch {
             send({ error: { code: -32000, message: 'Native UIA read failed.' } });
         }

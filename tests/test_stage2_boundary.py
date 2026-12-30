@@ -20,6 +20,21 @@ ROOT = Path(__file__).resolve().parents[1]
 TEST_BEARER = 'dummy-test-authorization' + '_' * 22
 NATIVE_FAIL = 'UPSTREAM_ERROR'
 
+# Test process only: request normal HTTP shutdown through its inherited
+# stdin, not a network route. Abruptly killing the parent races Windows
+# directory cleanup while its children are still processing EOF.
+HTTP_EOF = '''
+import sys, threading, uvicorn
+serve = uvicorn.Server.serve
+async def fixture_serve(self, *args, **kwargs):
+    def stop():
+        sys.stdin.buffer.read(1)
+        self.should_exit = True
+    threading.Thread(target=stop, daemon=True).start()
+    return await serve(self, *args, **kwargs)
+uvicorn.Server.serve = fixture_serve
+'''
+
 DESKTOP_BACKEND = '''
 const { createInterface } = require('node:readline');
 if (process.argv.length !== 2 || process.env.RUSTPILOT_MCP_HTTP_BEARER) process.exit(2);
@@ -33,7 +48,9 @@ for (const stdout of [process.stdout]) {
       serverInfo: { name: 'desktop-touch', version: '2.4.6' } });
     else if (method === 'tools/call' && params.name === 'run_macro'
       && params.arguments.steps.every(step => step.tool === 'sleep')) {
-      send({ content: [], structuredContent: { backend: 'dummy-private-pipe' } });
+      const results = params.arguments.steps.map(({tool}, step) => ({step, tool, ok: true, text: ['slept']}));
+      send({ content: [], structuredContent: { backend: 'dummy-private-pipe', results,
+        steps_total: results.length, steps_completed: results.length } });
     } else send({ content: [], isError: true });
   });
 }
@@ -64,6 +81,7 @@ def dummy_release(directory):
     (root / 'dist' / 'index.js').write_text(DESKTOP_BACKEND, encoding='utf-8')
     (root / 'dist' / 'engine' / 'package.json').write_text('{"type":"module"}', encoding='utf-8')
     (root / 'dist' / 'engine' / 'native-engine.js').write_text(NATIVE_BACKEND, encoding='utf-8')
+    (root / 'dist' / 'engine' / 'screenshot-cache.js').write_text('throw new Error("real cache loaded")')
     return root
 
 
@@ -77,7 +95,7 @@ def child_env(directory, release):
     return env
 
 
-def exchange(port, body, *, authorized=True, session=None, path='/mcp'):
+def exchange(port, body, *, authorized=True, session=None, path='/mcp', sizes=None):
     headers = {'Accept': 'application/json, text/event-stream', 'Content-Type': 'application/json'}
     if authorized:
         headers['Authorization'] = 'Bearer ' + TEST_BEARER
@@ -88,6 +106,10 @@ def exchange(port, body, *, authorized=True, session=None, path='/mcp'):
         with_connection.request('POST', path, json.dumps(body), headers)
         response = with_connection.getresponse()
         data = response.read(1024 * 1024)
+        if sizes is not None:
+            sizes.append(len(data))
+        if len(data) > 8000:
+            print(f'FLAG: MCP response exceeds 8000 bytes: {len(data)} B', flush=True)
         return response.status, response.getheader('Mcp-Session-Id'), json.loads(data) if data else None
     finally:
         with_connection.close()
@@ -105,6 +127,7 @@ SLEEP = {'steps': [{'tool': 'sleep', 'params': {'ms': 10}}]}
 class MCP:
     def __init__(self, test, port):
         self.test, self.port, self.seq = test, port, 1
+        self.sizes = []
         status, self.session, frame = exchange(port, INIT)
         test.assertEqual(status, 200)
         test.assertIsNotNone(self.session)
@@ -113,9 +136,12 @@ class MCP:
         test.assertEqual(status, 202)
 
     def call(self, tool, **args):
+        return self.rpc('tools/call', {'name': tool, 'arguments': args})
+
+    def rpc(self, method, params):
         self.seq += 1
-        req = request('tools/call', {'name': tool, 'arguments': args}, self.seq)
-        status, _, frame = exchange(self.port, req, session=self.session)
+        req = request(method, params, self.seq)
+        status, _, frame = exchange(self.port, req, session=self.session, sizes=self.sizes)
         self.test.assertEqual(status, 200)
         self.test.assertEqual(frame['id'], self.seq)
         return frame['result']
@@ -165,7 +191,9 @@ def free_fixture_port():
 
 
 @unittest.skipUnless(sys.platform == 'win32' and shutil.which('node.exe'), 'requires Windows and Node')
-class Boundary(unittest.TestCase):
+class BoundaryFixture(unittest.TestCase):
+    fixture_timeout = None
+
     def setUp(self):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='rp-boundary-')))
         self.release = dummy_release(self.directory)
@@ -182,8 +210,11 @@ class Boundary(unittest.TestCase):
             env['DESKTOP_TOUCH_DISABLE_NATIVE_UIA'] = '1'
         # Test-process-only port substitution: ordinary hosts may already have
         # listeners on the production ports. Never stop or query those services.
+        timeout = '' if self.fixture_timeout is None else f'u._CALL_TIMEOUT={self.fixture_timeout}; '
         code = ('import rustpilot_mcp.upstream as u; from rustpilot_mcp import server as s; '
-                f'u.LEGACY_PORT={self.retired}; s._HTTP_PORT={self.port}; s.main()')
+                f'u.LEGACY_PORT={self.retired}; s._HTTP_PORT={self.port}; {timeout}s.main()')
+        if http:
+            code = HTTP_EOF + code
         args = [sys.executable, '-c', code] + (['--http'] if http else [])
         return subprocess.Popen(args, env=env, cwd=ROOT, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL, stderr=subprocess.PIPE,
@@ -207,8 +238,13 @@ class Boundary(unittest.TestCase):
                 yield
             finally:
                 if proc.poll() is None:
-                    proc.terminate()
-                proc.wait(timeout=5)
+                    proc.stdin.close()
+                    try:
+                        self.assertEqual(proc.wait(timeout=15), 0, 'fixture failed graceful HTTP shutdown')
+                    except subprocess.TimeoutExpired:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+                        self.fail('fixture did not shut down after EOF')
 
     def assert_retired_closed(self):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -222,16 +258,19 @@ class Boundary(unittest.TestCase):
 
     def result(self, reply):
         self.assertFalse(reply.get('isError', False), 'allowed request failed')
-        self.assertTrue(all(block['type'] == 'text' for block in reply.get('content', ())))
-        if 'structuredContent' in reply:
-            return reply['structuredContent']
-        return json.loads(reply['content'][0]['text'])
+        self.assertTrue(reply.get('content') == [], 'expected only structured data')
+        return reply['structuredContent']
 
     def error(self, reply, code):
         self.assertTrue(reply.get('isError'))
-        self.assertEqual(reply['structuredContent']['code'], code)
-        self.assertNotIn('dummy native failure', json.dumps(reply))
+        self.assertTrue(reply['structuredContent'] == {'ok': False, 'code': code})
+        self.assertEqual(len(reply['content']), 1)
+        block = reply['content'][0]
+        self.assertTrue(block['type'] == 'text' and block['text'] and code not in block['text'])
+        self.assertTrue('dummy native failure' not in json.dumps(reply))
 
+
+class Boundary(BoundaryFixture):
     def test_http_requires_configuration(self):
         with self.launch(self.release, http=True, configured=False) as proc:
             _, diagnostic = proc.communicate(timeout=8)
@@ -253,7 +292,9 @@ class Boundary(unittest.TestCase):
             self.assertEqual(exchange(relay, INIT, authorized=False)[0], 401)
             self.assertEqual(self._denied_route_status(relay), 404)
             mcp = MCP(self, relay)
-            self.assertEqual(self.result(mcp.call('desktop_batch', **SLEEP))['backend'], 'dummy-private-pipe')
+            batch = self.result(mcp.call('desktop_batch', **SLEEP))
+            self.assertEqual(batch['steps_completed'], 1)
+            self.assertNotIn('backend', batch)
             read = self.result(mcp.call('desktop_observe', hwnd='00041'))
             self.assertEqual(read['provenance'], {'engine': 'rust-uia', 'fresh': True})
             self.assertEqual(read['window']['title'], 'dummy-read-1')
@@ -291,7 +332,7 @@ class Boundary(unittest.TestCase):
                 send({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
                 send(request('tools/call', {'name': 'desktop_batch', 'arguments': SLEEP}, 2))
                 reply = json.loads(queue.get(timeout=10))['result']
-                self.assertEqual(self.result(reply)['backend'], 'dummy-private-pipe')
+                self.assertEqual(self.result(reply)['results'][0]['tool'], 'sleep')
                 self.assert_retired_closed()
                 proc.stdin.close()
                 self.assertEqual(proc.wait(timeout=10), 0)
