@@ -81,23 +81,18 @@ The owned process listened on `127.0.0.1:23848` with an isolated `RUSTPILOT_VAUL
 
 Use `tests/test_stage2_boundary.py` and `tests/test_stage2_payload.py` for the current inert local transport fixture. It does not inspect or reuse any prior raw runner or the actual tunnel.
 
-## Reproduce the opt-in live gate
+## Current gate evidence — HOLD, step 3
 
-**This replaces and clears the Windows clipboard and opens disposable windows.** Use one exclusive, unlocked, credential-free test desktop. Close Notepad, signed-in browsers and other sensitive windows before starting. Do not concurrently interact with the desktop or use a real secret. Use the Python 3.12 environment above and the installed Helium fixture required by Stage 1. The suite sets a new `RUSTPILOT_VAULT_PATH` outside the repo for each test, uses dummy-only data, exercises DPAPI and clipboard/file side effects, and launches its own stdio aggregator. Do not run a manual aggregator or supply a real vault path for this test.
+The [authorized zero-skip procedure](STAGE_2_LIVE_GATE.md) replaces the single discovery command. No real desktop, clipboard, legacy listener or tunnel was used for this step. See [status](STAGE_STATUS.md) for versions, commands and counts. The following are harness results and requirements, **not** live verification.
 
-```powershell
-# Set RUSTPILOT_DESKTOP_TOUCH_RELEASE to the reviewed release as above.
-# Confirm an exclusive lab, without an active tunnel, Stage 1 runner or aggregator.
-try {
-    $env:RUSTPILOT_STAGE2_LIVE = '1'
-    & $python -m unittest discover -s tests -p test_stage2_aggregator.py -v
-    if ($LASTEXITCODE -ne 0) { throw 'Stage 2 live gate failed.' }
-} finally {
-    Remove-Item Env:RUSTPILOT_STAGE2_LIVE -ErrorAction SilentlyContinue
-}
-```
+- **T10 ordering.** The live test and [offline gate](../tests/test_stage2_gate.py) share a two-step, read-only native text batch. The [test process driver](../tests/stage2_gate_driver.py) runs the actual CLI and FastMCP stdio handler. It wraps lock acquisition and private-session writes/replies. In the first order the client waits for the completed first pipe write, then submits entry. Reply consumption waits for a failed nonblocking acquisition of the same held lock. Both matched native reads and completion of the open batch must precede entry. In reverse, entry holds the serializer until the batch contends, then activates blind mode. The waiting batch must be denied without any private write. Both cases assert ordered public replies, serialized state transitions, exact transport events and the cumulative count. Fixed markers go only to the harness via stderr; no production flag, endpoint or tool. Wait deadlines are watchdogs.
+- **Timeout and restart (inert only).** The real private reader runs with a dummy native module and a temporary ledger of synthetic read targets. A matched reply is withheld at the client boundary and the enclosing AnyIO deadline explicitly expired. This is a delivery fault, **not** evidence of a naturally stalled Windows UIA task. Both the batch and queued entry must report uncertainty, with no second step, subsequent dispatch or successful entry. After clean EOF the next process must start at zero, still deny while blind, and dispatch only a new explicit read after exit. The ledger is checked across shutdown/restart. The driver checks released lock, terminated children, closed sessions, empty pending buffers and released temporary homes; the client checks no residual responses. Separate low-level pipe doubles cover initialization timeout, unconsumed late replies, disposable capture retirement, forced shutdown, malformed/partial replies, dead shared children and no implicit replay.
+- **Live coverage still required.** Real T10 uses the reviewed native reader against owned scratch UI, checks both reads, explicit scoped PNG outside blind mode, all five public desktop routes and retired/indirect aliases while blind, unchanged clipboard on denial, a real failed exit and verified cleanup. T13 retains the owned focus + fresh UIA batch. Only inert T10 processes substitute a temporary release/port or inject timeout. T14 runs the separate raw Stage 1 lab after Stage 2 shuts down. Independently verify real routing, capture non-retention and cleanup; neither a simulated transport nor a relay proves deployment.
 
-A skipped test is not a pass. T14 runs the full seven-test Stage 1 regression as a separate raw lab only after all Stage 2 aggregators are stopped, then stops its lab runner. The publication gate requires a clean scan of the final staged index and tracked working copies.
+### Measurement boundaries
+
+- T10 emits one numeric record per response. Stdio wire bytes include line endings. Non-image bytes retain the JSON envelope, metadata, quotes and line ending, excluding only the Base64 value. Report encoded bytes, raw PNG bytes and their difference separately; estimated text tokens are the ceiling of non-image Unicode characters divided by four, **not** vision tokens. No returned text, image data or other payload is printed. Each response over 8,000 B is flagged, including images. Example inert 1×1 response: **332 B = 240 B non-image + 92 B Base64** (69 B PNG + 23 B expansion); 60 estimated text tokens.
+- T9 reports initial fixture setup (including initialization and initial clipboard clearance), final unittest cleanup and individual tool round trips separately. Explicit timer, contention, shutdown and auxiliary fixture work remains in the overall test total. T13 validates one warm-up of each operation, then reports one timed observation and one timed batch. For both tests each operation runs from immediately before writing the prepared request until the reader receives its complete matching line, before parsing, safety assertions and printing. Totals include fixtures and are not steady-state latencies. No live timings were collected.
 
 ## Historical staged live gate — 7/7 on the prior TCP-using tree
 
