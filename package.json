@@ -1,0 +1,8 @@
+{
+  "name": "rustpilot-mcp",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "@harusame64/desktop-touch-mcp": "2.4.6"
+  }
+}
