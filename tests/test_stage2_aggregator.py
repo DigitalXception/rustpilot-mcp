@@ -1,0 +1,909 @@
+"""Stage 2 real Windows gate. Opt in with RUSTPILOT_STAGE2_LIVE=1.
+
+Use an unlocked, credential-free, exclusive test desktop. The suite replaces
+and clears the clipboard, and starts disposable windows. Close Notepad first;
+do not interact with the desktop during the gate. No tunnel or CDP is used.
+"""
+
+import base64
+from contextlib import contextmanager
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from traceback import walk_tb
+import unittest
+import zlib
+
+from stage2_live_support import (
+    AuditFailure, CANARY, CAPTURE_FAILURE_SECRET, JSON_SECRET, PASTE, SECRET_BYTES, SECRETS,
+    SHORT_TERMINAL, Stdio, assert_no_images, assert_os_clipboard_receipt,
+    assert_second_process_rejected, child_env,
+    clipboard_empty, clipboard_history_flags, contended_replacement_format, edit_value,
+    focus_notepad_editor, hold_clipboard,
+    notepad, notepad_has_focus, objects, pin_test_file, require, scratch_title,
+    stage_oversized_clipboard, strict_json, threaded_clipboard_hold, tool, walk,
+)
+from test_stage1_desktop_touch import (
+    POWERSHELL, ROOT, SCRATCH_BUTTON, SCRATCH_LABEL, scratch, scratch_console, user32, window_pid,
+)
+
+REQUIRED = object()
+ANNOTATIONS = ('readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint')
+# Reviewed public contract, independent of the server registration and doc generator.
+TOOL_CONTRACT = {
+    'desktop_observe': ('TFTT', {'hwnd': ('string', REQUIRED), 'mode': ('string', 'text')}),
+    'desktop_action': ('FTFT', {'action': ('string', REQUIRED), 'params': ('object', REQUIRED)}),
+    'desktop_windows': ('FFFT', {'action': ('string', 'list'), 'hwnd': ('string', ''),
+                                   'title': ('string', ''), 'corner': ('string', ''),
+                                   'width': ('integer', 0), 'height': ('integer', 0)}),
+    'desktop_batch': ('FTFT', {'steps': ('array', REQUIRED)}),
+    'desktop_screenshot': ('TFTT', {'hwnd': ('string', '')}),
+    'desktop_terminal': ('FTFT', {'command': ('string', REQUIRED), 'pane_id': ('string', REQUIRED),
+                                    'pattern': ('string', 'RUSTPILOT_DONE')}),
+    'blind_mode_enter': ('FFTF', {'reason': ('string', REQUIRED)}),
+    'blind_mode_exit': ('FTFF', {'clear_clipboard': ('boolean', True)}),
+    'blind_mode_status': ('TFTF', {}),
+    'vault_capture_from_clipboard': ('FTFF', {'name': ('string', REQUIRED), 'service': ('string', ''),
+                                              'clear_clipboard': ('boolean', True)}),
+    'vault_list': ('TFTF', {}),
+    'vault_copy_to_clipboard': ('FTFF', {'name': ('string', REQUIRED), 'auto_clear_seconds': ('integer', 30)}),
+    'vault_paste_into_focused': ('FTFT', {'name': ('string', REQUIRED), 'press_enter': ('boolean', False)}),
+    'vault_write_env': ('FTTF', {'name': ('string', REQUIRED), 'env_path': ('string', REQUIRED),
+                                  'var_name': ('string', REQUIRED)}),
+    'vault_delete': ('FTTF', {'name': ('string', REQUIRED)}),
+}
+REASON = 'audit_secret_creation'
+PROTECTED = {'skydive-sdk', 'tunnel-client'}
+FIXED_FAILURES = {
+    'VAULT_ERROR': 'Vault operation failed.',
+    'ENV_RECOVERY_INCOMPLETE': 'Env export failed and destination recovery could not be verified.',
+    'ENV_WRITE_ROLLED_BACK': 'Env export failed; the destination changes were rolled back.',
+    'CLIPBOARD_CLEANUP_PENDING': 'Resolve the unverified clipboard cleanup before continuing.',
+}
+
+
+@contextmanager
+def env_value(name, value):
+    previous = os.environ.get(name)
+    os.environ[name] = str(value)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = previous
+
+
+def payload(frame):
+    require(isinstance(frame.get('result'), dict), 'Expected an MCP tool result')
+    result = frame['result']
+    if result.get('isError') is True:
+        structured = result.get('structuredContent')
+        code = structured.get('code') if isinstance(structured, dict) else None
+        known = (*FIXED_FAILURES, 'INVALID_ARGUMENTS', 'OPERATION_FAILED', 'UPSTREAM_ERROR', 'BLIND_MODE_ACTIVE',
+                 'DESKTOP_STATE_UNCERTAIN', 'UPSTREAM_OUTPUT_BLOCKED', 'OUTPUT_BLOCKED', 'UNKNOWN_TOOL')
+        raise AuditFailure(f'MCP tool error: {code}' if code in known else 'MCP tool returned an unexpected error')
+    if isinstance(result.get('structuredContent'), dict):
+        return result['structuredContent']
+    candidates = list(objects(result.get('content', [])))
+    for item in candidates:
+        if not {'type', 'text'} <= item.keys():
+            return item
+    raise AuditFailure('Missing JSON tool payload')
+
+
+def is_tool_error(frame):
+    result = frame.get('result', {})
+    return ('error' in frame or result.get('isError') is True
+            or any(item.get('ok') is False and ('error' in item or 'code' in item)
+                   for item in objects(result)))
+
+
+def assert_fixed_failure(frame, label, *, code='VAULT_ERROR'):
+    assert_no_images(frame)
+    expected = {'ok': False, 'code': code, 'message': FIXED_FAILURES[code]}
+    result = frame.get('result', {})
+    require(frame.keys() == {'jsonrpc', 'id', 'result'} and isinstance(result, dict)
+            and result.keys() == {'isError', 'structuredContent', 'content'}
+            and result['isError'] is True and result['structuredContent'] == expected,
+            f'Expected only the fixed wire error {code} for {label}')
+    parts = result['content']
+    require(isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict)
+            and parts[0].keys() == {'type', 'text'} and parts[0]['type'] == 'text'
+            and strict_json(parts[0]['text']) == expected,
+            f'Unexpected rendered error or diagnostic content for {label}')
+
+
+def assert_public_contract(entry):
+    name = entry.get('name')
+    require(isinstance(name, str) and name in TOOL_CONTRACT, 'Unexpected discovery tool')
+    flags, params = TOOL_CONTRACT[name]
+    hints = entry.get('annotations', {})
+    require(isinstance(hints, dict) and all(hints.get(hint) is (flag == 'T')
+                                            for hint, flag in zip(ANNOTATIONS, flags)),
+            f'Wrong or missing public annotations for {name}')
+    schema = entry.get('inputSchema', {})
+    props, required = schema.get('properties', {}), schema.get('required', [])
+    expected_required = {key for key, (_, default) in params.items() if default is REQUIRED}
+    require(schema.get('type') == 'object' and isinstance(props, dict) and props.keys() == params.keys()
+            and isinstance(required, list) and len(required) == len(expected_required)
+            and set(required) == expected_required, f'Wrong parameters or required arguments for {name}')
+    for key, (kind, default) in params.items():
+        prop = props[key]
+        actual = prop.get('default', REQUIRED)
+        require(prop.get('type') == kind and 'anyOf' not in prop and 'oneOf' not in prop
+                and type(actual) is type(default) and actual == default,
+                f'Wrong parameter type or default for {name}.{key}')
+        if kind == 'array':
+            require(prop.get('items', {}).get('type') == 'object', f'Wrong item type for {name}.{key}')
+
+
+def assert_scoped_png(frame, hwnd, title):
+    result = frame.get('result', {})
+    contents = result.get('content', [])
+    require(result.get('isError') is not True and isinstance(contents, list) and contents,
+            'Scoped screenshot did not return MCP content')
+    require(all(item.get('type') in ('text', 'image') for item in contents),
+            'Scoped screenshot returned a non-text, non-image attachment')
+    images = [item for item in contents if item.get('type') == 'image']
+    require(len(images) == 1 and images[0].get('mimeType') == 'image/png',
+            'Scoped screenshot did not return exactly one inline PNG')
+    png = base64.b64decode(images[0]['data'], validate=True)
+    require(png[:8] == b'\x89PNG\r\n\x1a\n', 'Invalid scoped PNG signature')
+    pos, chunks, width, height = 8, [], 0, 0
+    while pos + 12 <= len(png):
+        size, kind = struct.unpack_from('>I4s', png, pos)
+        start, end = pos + 8, pos + 8 + size
+        require(end + 4 <= len(png) and zlib.crc32(png[pos + 4:end]) == struct.unpack_from('>I', png, end)[0],
+                'Scoped PNG contains a corrupt chunk')
+        if not chunks:
+            require(kind == b'IHDR' and size == 13, 'Scoped PNG is missing a valid IHDR')
+            width, height = struct.unpack_from('>II', png, start)
+        chunks.append(kind)
+        pos = end + 4
+        if kind == b'IEND':
+            require(size == 0, 'Scoped PNG has an invalid IEND')
+            break
+    require(pos == len(png) and b'IDAT' in chunks and chunks[-1:] == [b'IEND'] and width > 0 and height > 0,
+            'Scoped PNG is incomplete or empty')
+    metadata = [node['capture'] for node in objects(result) if isinstance(node.get('capture'), dict)]
+    require(metadata and all(item.get('window', {}).get('hwnd') == str(hwnd)
+                             and item['window'].get('title') == title
+                             and item.get('captureSource') in ('wgc', 'printwindow')
+                             and (item.get('width'), item.get('height')) == (width, height) for item in metadata),
+            'Scoped PNG metadata did not identify the owned scratch window and dimensions')
+
+
+def assert_denied(frame, label):
+    assert_no_images(frame)
+    require(is_tool_error(frame) and any(re.search(r'\bBLIND_MODE_ACTIVE\b', s) for s in walk(frame)
+                                         if isinstance(s, str)), f'Blind denial missing for {label}')
+
+
+def regular_file(path):
+    info = path.lstat()
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def file_matches_original(path, expected):
+    # Read only the original byte range, never the range deliberately locked
+    # beyond EOF. fstat checks that no extra bytes escaped that comparison.
+    if not regular_file(path):
+        return False
+    with path.open('rb', buffering=0) as stream:
+        return os.fstat(stream.fileno()).st_size == len(expected) and stream.read(len(expected)) == expected
+
+
+def steps_for(hwnd):
+    return [{'tool': 'focus_window', 'params': {'hwnd': str(hwnd)}},
+            {'tool': 'screenshot', 'params': {'hwnd': str(hwnd), 'detail': 'text', 'ocrFallback': 'never'}}]
+
+
+def assert_observation(result, hwnd, title):
+    assert_no_images(result)
+    observed = list(walk(result))
+    require(str(hwnd) in observed and title in observed,
+            'Observation lacked the owned scratch HWND or title')
+    require(SCRATCH_BUTTON in observed and SCRATCH_LABEL in observed,
+            'Observation lacked the live scratch UIA button or label')
+    require(not any(item.get('ok') is False or item.get('ocrFallbackFired')
+                    or item.get('uiaError') for item in objects(result)), 'Observation reported a UIA failure')
+
+
+def assert_batch(result, steps, hwnd, title):
+    assert_no_images(result)
+    n = len(steps)
+    batch = next((item for item in objects(result) if item.get('steps_total') == n
+                  and item.get('steps_completed') == n and isinstance(item.get('results'), list)), None)
+    require(batch is not None, 'Live batch did not complete all steps')
+    rows = batch['results']
+    require(len(rows) == n and all(isinstance(row, dict) and row.get('step') == i
+                                  and row.get('ok') is True and row.get('tool') == step['tool']
+                                  for i, (row, step) in enumerate(zip(rows, steps))),
+            'Live batch did not report successful ordered results')
+    assert_observation(rows[-1], hwnd, title)
+
+
+class MeteredResult:
+    """Keep arbitrary tool, OS and subprocess errors out of unittest tracebacks."""
+
+    def __init__(self, result):
+        self.result = result
+        self.passed = False
+
+    def __getattr__(self, name):
+        return getattr(self.result, name)
+
+    def addSuccess(self, test):
+        self.result.addSuccess(test)
+        self.passed = True
+
+    @staticmethod
+    def _safe(err):
+        exc = err[1]
+        if type(exc) is AuditFailure:
+            message = str(exc)
+        else:
+            locations = []
+            for frame, line in walk_tb(err[2]):
+                filename = Path(frame.f_code.co_filename).name
+                if filename in {'test_stage2_aggregator.py', 'stage2_live_support.py',
+                                'test_stage1_desktop_touch.py', 'store.py'}:
+                    locations.append(f'{filename}:{line}')
+            at = ' at ' + ' → '.join(locations) if locations else ''
+            message = f'Unexpected {type(exc).__name__}{at}; details suppressed'
+        return AssertionError, AssertionError(message), None
+
+    def addError(self, test, err):
+        self.result.addError(test, self._safe(err))
+
+    def addFailure(self, test, err):
+        self.result.addFailure(test, self._safe(err))
+
+
+@unittest.skipUnless(os.environ.get('RUSTPILOT_STAGE2_LIVE') == '1', 'Set RUSTPILOT_STAGE2_LIVE=1 for the Windows live gate')
+class Live(unittest.TestCase):
+    # Zero-pad T8/T9 method names so the regression and cleanup check is last.
+    passed = set()
+    directories = set()
+    upstream_verified = False
+
+    @classmethod
+    def setUpClass(cls):
+        cls.passed = set()
+        cls.directories = set()
+        cls.upstream_verified = False
+
+    def run(self, result=None):
+        if os.environ.get('RUSTPILOT_STAGE2_LIVE') != '1':
+            return super().run(result)
+        original = self.defaultTestResult() if result is None else result
+        sanitized = MeteredResult(original)
+        self.received = self.chars = 0
+        started = time.perf_counter()
+        label = 'T' + str(int(self._testMethodName.split('_')[1][1:]))
+        try:
+            super().run(sanitized)
+        finally:
+            if sanitized.passed:
+                type(self).passed.add(label)
+            ms = (time.perf_counter() - started) * 1000
+            print(f'{label} {"PASS" if sanitized.passed else "FAIL"}: {ms:.2f} ms, '
+                  f'{self.received} received B, ~{math.ceil(self.chars / 4)} tokens', flush=True)
+        return original
+
+    def count(self, raw):
+        self.received += len(raw)
+        self.chars += len(raw.decode('utf-8', errors='replace'))
+
+    def setUp(self):
+        require(sys.platform == 'win32' and sys.version_info[:2] == (3, 12),
+                'Live Stage 2 requires Windows Python 3.12')
+        base = Path(tempfile.gettempdir()).resolve()
+        repo = ROOT.resolve()
+        require(not base.is_relative_to(repo) and not PROTECTED.intersection(p.casefold() for p in base.parts),
+                'System temporary base must be outside the repository and protected paths')
+        directory = self.enterContext(tempfile.TemporaryDirectory(prefix='rp-stage2-', dir=base))
+        self.directory = Path(directory).resolve()
+        type(self).directories.add(self.directory)
+        self.path = self.directory / 'state.json'
+        self.enterContext(env_value('RUSTPILOT_VAULT_PATH', self.path))
+        if self._testMethodName.startswith('test_T14'):
+            return
+        if not type(self).upstream_verified:
+            result = subprocess.run([POWERSHELL, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                                     '-File', 'scripts/start_desktop_touch.ps1', '-Action', 'Verify'],
+                                    cwd=ROOT, env=child_env(self.path), capture_output=True, timeout=30,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+            require(result.returncode == 0, 'Start the owned Stage 1 desktop-touch runner before the live gate')
+            type(self).upstream_verified = True
+        self.mcp = Stdio(self.path, self)
+        self.addCleanup(self.cleanup_session)
+        self.mcp.initialize()
+
+    def cleanup_session(self):
+        try:
+            self.mcp.close()
+        finally:
+            if hasattr(self, 'clear_clipboard'):
+                self.final_clipboard_cleanup()
+
+    def clipboard(self):
+        # Import only after setting the unique path. Never query old clipboard contents.
+        sys.path.insert(0, str(ROOT / 'src'))
+        try:
+            with env_value('APPDATA', self.directory / 'roaming'):
+                from rustpilot_mcp.vault import Vault, clear_clipboard, read_clipboard, write_clipboard
+        finally:
+            sys.path.pop(0)
+        self.Vault, self.read_clipboard, self.write_clipboard = Vault, read_clipboard, write_clipboard
+        self.clear_clipboard = clear_clipboard
+        self.final_clipboard_cleanup()
+
+    def local_vault_call(self, name, *args):
+        with env_value('APPDATA', self.directory / 'roaming'):
+            return getattr(self.Vault(), name)(*args)
+
+    def final_clipboard_cleanup(self):
+        require(self.clear_clipboard() is not False, 'Could not clear the live audit clipboard')
+        self.assert_clipboard_empty()
+
+    def assert_clipboard_empty(self, diagnostic='The live audit clipboard was not empty'):
+        require(clipboard_empty() and self.read_clipboard() == '', diagnostic)
+
+    def stage_clipboard(self, value):
+        require(self.write_clipboard(value) is not False, 'Could not write dummy clipboard content')
+        require(self.read_clipboard() == value, 'Dummy clipboard write was not delivered')
+
+    def call(self, tool_name, /, **args):
+        frame = self.mcp.request(*tool(tool_name, **args))
+        assert_no_images(frame)
+        return payload(frame)
+
+    def vault_ok(self, tool_name, **args):
+        result = self.call(tool_name, **args)
+        require(result.get('ok') is True, f'{tool_name} did not report success')
+        return result
+
+    def capture(self, name, value):
+        self.stage_clipboard(value)
+        result = self.vault_ok('vault_capture_from_clipboard', name=name, service='audit', clear_clipboard=True)
+        self.assert_clipboard_empty()  # No polling: the tool must wipe before reporting success.
+        require(result.get('length') == len(value), 'Capture returned incorrect length metadata')
+        return result
+
+    def export(self, name, variable, expected):
+        path = self.directory / '.env'
+        require(not path.exists(), 'Expected a fresh temporary env file')
+        self.addCleanup(path.unlink, missing_ok=True)
+        self.vault_ok('vault_write_env', name=name, env_path=str(path), var_name=variable)
+        require(path.exists() and regular_file(path), 'Expected a regular temporary env file')
+        line = path.read_text(encoding='utf-8-sig').splitlines()
+        require(len(line) == 1 and line[0].partition('=')[0] == variable,
+                'Temporary env file did not contain exactly the requested variable')
+        value = line[0].partition('=')[2]
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        require(value == expected, 'Temporary env file did not contain the exact stored canary')
+        path.unlink()
+        require(not path.exists(), 'Temporary env file remained after deletion')
+        return value
+
+    def test_T08_discovery(self):
+        names = []
+        params = {}
+        for _ in range(16):
+            frame = self.mcp.request('tools/list', params)
+            data = frame.get('result', {})
+            require(isinstance(data.get('tools'), list), 'Invalid discovery reply')
+            for item in data['tools']:
+                assert_public_contract(item)
+                names.append(item['name'])
+            if not (cursor := data.get('nextCursor')):
+                break
+            params = {'cursor': cursor}
+        else:
+            raise AuditFailure('Discovery pagination did not finish')
+        require(len(names) == 15 and set(names) == TOOL_CONTRACT.keys(), 'Discovery manifest is not the exact 15 allowed tools')
+        require(self.received < 32000, 'Initialization plus discovery exceeded the 32000-byte limit')
+        print(f'T8 byte reduction vs Stage 1 (210883 B): {1 - self.received / 210883:.2%}', flush=True)
+
+    def test_T09_capture_file_copy_delete(self):
+        self.clipboard()
+        name = 'TEST_CANARY'
+        result = self.capture(name, CANARY)
+        require(result.get('length') == 36 and result.get('last4') == 'CRET', 'Capture returned incorrect canary metadata')
+        require(self.path.exists() and regular_file(self.path) and self.path.stat().st_size > 0,
+                'Capture did not persist state to the isolated disk file')
+
+        def listed(data):
+            require(data.get('ok') is True and isinstance(data.get('entries'), list), 'Vault list did not succeed')
+            require(not any(secret in text for text in walk(data) if isinstance(text, str) for secret in SECRETS),
+                    'Plaintext secret appeared in vault list metadata')
+            return {entry['name']: entry for entry in data['entries']}
+
+        self.assert_encrypted_files()
+        for data in (self.local_vault_call('vault_list'), self.vault_ok('vault_list')):
+            entries = listed(data)
+            require(set(entries) == {name} and entries[name].get('last4') == 'CRET',
+                    'Fresh disk/MCP listing did not match the captured entry')
+        self.export(name, 'RP_STAGE2_DUMMY', CANARY)
+
+        # The captured value is already read when the real atomic file replace
+        # fails. Even on that path the caller requested a clipboard clear.
+        persisted = self.path.read_bytes()
+        self.stage_clipboard(CAPTURE_FAILURE_SECRET)
+        with pin_test_file(self.path):
+            failure = self.mcp.request(*tool('vault_capture_from_clipboard', name='TEST_FAILED_CAPTURE',
+                                             service='audit', clear_clipboard=True))
+        assert_fixed_failure(failure, 'locked capture state file')
+        self.assert_clipboard_empty('Failed capture left its canary on the clipboard')
+        require(self.path.read_bytes() == persisted and set(listed(self.vault_ok('vault_list'))) == {name},
+                'Failed capture changed the previously stored state')
+        empty_capture = self.mcp.request(*tool('vault_capture_from_clipboard', name='TEST_EMPTY_CAPTURE'))
+        assert_fixed_failure(empty_capture, 'empty clipboard capture')
+        self.assert_clipboard_empty()
+        stage_oversized_clipboard()
+        oversized = self.mcp.request(*tool('vault_capture_from_clipboard', name='TEST_OVERSIZED_CAPTURE',
+                                          service='audit', clear_clipboard=True))
+        assert_fixed_failure(oversized, 'oversized Unicode capture after opening the clipboard')
+        self.assert_clipboard_empty('Rejected oversized Unicode payload was not wiped')
+        require(self.path.read_bytes() == persisted and set(listed(self.vault_ok('vault_list'))) == {name},
+                'Oversized capture changed the previously stored state')
+
+        env_path = self.directory / '.env'
+        self.mcp.watch_private_path(env_path)
+        original = b'RP_SYNTHETIC=original\r\n'
+        with env_path.open('xb') as stream:
+            stream.write(original)
+        try:
+            with pin_test_file(env_path):
+                failure = self.mcp.request(*tool('vault_write_env', name=name, env_path=str(env_path),
+                                                 var_name='RP_SYNTHETIC'))
+            assert_fixed_failure(failure, 'locked env file')
+            require(regular_file(env_path) and env_path.read_bytes() == original,
+                    'Failed export did not preserve the locked env file byte for byte')
+
+            # Allow the writer to open and read the original, but deny one byte
+            # in the appended assignment. Writing the original range remains
+            # legal, so this should report a verified rollback over MCP.
+            appended_var = 'RP_ROLLBACK_APPEND'
+            with pin_test_file(env_path, lock_byte=len(original) + 2):
+                failure = self.mcp.request(*tool('vault_write_env', name=name, env_path=str(env_path),
+                                                 var_name=appended_var))
+                assert_fixed_failure(failure, 'env append byte-range lock', code='ENV_WRITE_ROLLED_BACK')
+                require(file_matches_original(env_path, original),
+                        'MCP export failure did not restore the original env bytes')
+
+            # A shared lock on the first existing byte allows read access, but
+            # prevents both the attempted write and rollback of that byte.
+            with pin_test_file(env_path, lock_byte=0, shared=True):
+                require(file_matches_original(env_path, original), 'Shared byte lock did not permit original env reads')
+                failure = self.mcp.request(*tool('vault_write_env', name=name, env_path=str(env_path),
+                                                 var_name=appended_var))
+                assert_fixed_failure(failure, 'env original byte shared lock', code='ENV_RECOVERY_INCOMPLETE')
+                require(file_matches_original(env_path, original), 'First-byte lock let the fixture write alter its file')
+            self.vault_ok('vault_write_env', name=name, env_path=str(env_path), var_name=appended_var)
+            expected = original + f'{appended_var}={CANARY}\r\n'.encode('ascii')
+            require(regular_file(env_path) and env_path.read_bytes() == expected,
+                    'Export did not append the expected assignment after removing the byte-range lock')
+        finally:
+            env_path.unlink(missing_ok=True)
+
+        short = self.capture('TEST_SHORT', 'Qz')
+        short_entries = listed(self.vault_ok('vault_list'))
+        require(short.get('last4') == '****' and short_entries['TEST_SHORT'].get('last4') == '****'
+                and not any('Qz' in text for text in walk([short, short_entries]) if isinstance(text, str)),
+                'Short secrets must be fully masked in capture and list metadata')
+
+        self.vault_ok('vault_copy_to_clipboard', name=name, auto_clear_seconds=2)
+        require(self.read_clipboard() == CANARY, 'Vault copy did not deliver the stored canary')
+        clipboard_history_flags()
+        limit = time.monotonic() + 4
+        while not clipboard_empty() and time.monotonic() < limit:
+            time.sleep(.05)
+        self.assert_clipboard_empty('Vault copy auto-clear did not empty the clipboard by its deadline')
+
+        for replace in (False, True):
+            self.vault_ok('vault_copy_to_clipboard', name=name, auto_clear_seconds=1)
+            with hold_clipboard():
+                # Hold past the timer and one normal Win32 open retry window.
+                time.sleep(2.25)
+                if replace:
+                    contended_replacement_format(publish=True)
+            if replace:
+                time.sleep(2)
+                require(contended_replacement_format(), 'Contended auto-clear wiped an unrelated replacement')
+                self.final_clipboard_cleanup()
+            else:
+                deadline = time.monotonic() + 4
+                while not clipboard_empty() and time.monotonic() < deadline:
+                    time.sleep(.05)
+                self.assert_clipboard_empty('Auto-clear did not retry and wipe its own write after contention')
+
+        for replacement in ('RP_STAGE2_REPLACEMENT', CANARY):
+            self.vault_ok('vault_copy_to_clipboard', name=name, auto_clear_seconds=2)
+            # A new write has a new sequence even when its text is identical.
+            self.stage_clipboard(replacement)
+            time.sleep(2.3)
+            require(self.read_clipboard() == replacement, 'An old auto-clear timer erased a replacement write')
+        self.final_clipboard_cleanup()
+        for entry in (name, 'TEST_SHORT'):
+            self.vault_ok('vault_delete', name=entry)
+        require(not listed(self.local_vault_call('vault_list')) and not listed(self.vault_ok('vault_list')),
+                'Deleted entries remained in memory or on disk')
+        self.capture(name, CANARY)
+        self.vault_ok('vault_copy_to_clipboard', name=name, auto_clear_seconds=30)
+        require(self.read_clipboard() == CANARY, 'Shutdown fixture did not receive its own clipboard write')
+        # The pending timer cannot reach its 30 s deadline during the 8 s EOF
+        # wait. This must be shutdown cleanup, not a timer or our finalizer.
+        self.mcp.close(graceful=True)
+        self.assert_clipboard_empty('Graceful EOF left a pending timed clipboard write behind')
+        for preserve_replacement in (False, True):
+            self.assert_exhausted_timer_shutdown(preserve_replacement=preserve_replacement)
+            self.assert_nonce_only_shutdown(preserve_replacement=preserve_replacement)
+        self.assert_encrypted_files()
+
+    def assert_nonce_only_shutdown(self, *, preserve_replacement):
+        # Exercise the cleanup entry point with a real published receipt. The
+        # only simulation is recording the known fallback state (no sequence);
+        # the receipt, clipboard owner, lock and all cleanup calls are real.
+        from rustpilot_mcp import store
+
+        self.assert_clipboard_empty()
+        try:
+            sequence = self.write_clipboard(CANARY)
+            with store._CLIPBOARD_LOCK:
+                write = store._PENDING_WRITE
+                require(write is not None and write.sequence == sequence and sequence > 0
+                        and write.owner and write.format_id and len(write.nonce) == 32,
+                        'Nonce-only fixture did not receive a real tracked clipboard receipt')
+                assert_os_clipboard_receipt(write)
+                pending = write._replace(sequence=0)
+                store._remember_write(pending)
+            with threaded_clipboard_hold():
+                require(store.cleanup_clipboard_on_shutdown() is False,
+                        'Nonce-only cleanup did not report exhaustion under a real clipboard lock')
+            with store._CLIPBOARD_LOCK:
+                require(store._PENDING_WRITE == pending, 'Exhaustion discarded the real nonce-only receipt')
+            assert_os_clipboard_receipt(pending)
+            require(self.read_clipboard() == CANARY, 'Nonce-only publication did not survive the locked attempts')
+            if preserve_replacement:
+                # Use an independent native publisher: calling store.write_clipboard
+                # here would replace the pending receipt in the code under test.
+                with hold_clipboard():
+                    contended_replacement_format(publish=True)
+                require(contended_replacement_format(), 'Nonce-only shutdown replacement did not land')
+                with store._CLIPBOARD_LOCK:
+                    require(store._PENDING_WRITE == pending, 'Fixture replaced the pending nonce in process state')
+            require(store.cleanup_clipboard_on_shutdown() is True, 'Nonce-only shutdown cleanup did not resolve the receipt')
+            with store._CLIPBOARD_LOCK:
+                require(store._PENDING_WRITE is None, 'Nonce-only cleanup retained a receipt after resolving it')
+            if preserve_replacement:
+                require(contended_replacement_format(), 'Nonce-only cleanup erased an unrelated replacement')
+            else:
+                self.assert_clipboard_empty('Nonce-only cleanup left its own clipboard formats behind')
+        finally:
+            self.final_clipboard_cleanup()
+
+    def assert_exhausted_timer_shutdown(self, *, preserve_replacement):
+        self.assert_clipboard_empty()
+        with tempfile.TemporaryDirectory(prefix='expiry-', dir=self.directory) as directory:
+            client = Stdio(Path(directory) / 'state.json', self)
+            try:
+                client.initialize()
+                name = 'TEST_EXHAUSTED_TIMER'
+                self.stage_clipboard(CANARY)
+                result = payload(client.request(*tool('vault_capture_from_clipboard', name=name,
+                                                      service='audit', clear_clipboard=True)))
+                require(result.get('ok') is True and result.get('length') == len(CANARY),
+                        'Retry-exhaustion fixture could not persist its own canary')
+                self.assert_clipboard_empty()
+                payload(client.request(*tool('blind_mode_enter', reason=REASON)))
+                result = payload(client.request(*tool('vault_copy_to_clipboard', name=name, auto_clear_seconds=2)))
+                require(result.get('ok') is True, 'Retry-exhaustion fixture could not publish its timed value')
+                require(self.read_clipboard() == CANARY, 'Retry-exhaustion fixture did not receive the timed value')
+                status = payload(client.request(*tool('blind_mode_status')))
+                require(status.get('active') is True and status.get('clipboard_cleanup_pending') is False,
+                        'A scheduled timer was reported as an unresolved clipboard cleanup')
+                with threaded_clipboard_hold():
+                    # Wait for the actual stderr verdict, not a guessed retry
+                    # duration. This thread still owns the lock when it arrives.
+                    require(client.cleanup_exhausted.wait(timeout=10),
+                            'Timed clipboard cleanup did not report retry exhaustion while held')
+                    status = payload(client.request(*tool('blind_mode_status')))
+                    require(status.get('active') is True and status.get('clipboard_cleanup_pending') is True,
+                            'Blind status did not report exhausted owned-write cleanup as unresolved')
+                    failure = client.request(*tool('blind_mode_exit', clear_clipboard=False))
+                    assert_fixed_failure(failure, 'skip-clear exit with unresolved timed write',
+                                         code='CLIPBOARD_CLEANUP_PENDING')
+                    status = payload(client.request(*tool('blind_mode_status')))
+                    require(status.get('active') is True and status.get('clipboard_cleanup_pending') is True,
+                            'Unresolved timed cleanup allowed the blind lock or pending flag to reset')
+                require(self.read_clipboard() == CANARY, 'The timed write was not pending after retry exhaustion')
+                if preserve_replacement:
+                    replacement = 'RP_AUDIT_AFTER_EXHAUSTION_REPLACEMENT'
+                    self.stage_clipboard(replacement)
+                client.close(graceful=True)
+                if preserve_replacement:
+                    require(self.read_clipboard() == replacement,
+                            'Graceful shutdown erased the replacement after timer retry exhaustion')
+                else:
+                    self.assert_clipboard_empty('Graceful shutdown did not clear the write after timer retry exhaustion')
+                self.assert_encrypted_files()
+            finally:
+                try:
+                    client.close()
+                finally:
+                    self.final_clipboard_cleanup()
+        require(not Path(directory).exists(), 'Retry-exhaustion aggregator temporary directory remained')
+
+    def assert_encrypted_files(self):
+        # The explicitly requested .env file is inspected and removed in export(), never by this scan.
+        count = 0
+        for parent, dirs, files in os.walk(self.directory, followlinks=False):
+            for name in dirs:
+                path = Path(parent) / name
+                require(not path.is_symlink() and not path.is_junction(), 'Unexpected reparse in audit directory')
+            for name in files:
+                path = Path(parent) / name
+                require(regular_file(path) and path.stat().st_size <= 16 * 1024 * 1024,
+                        'Unexpected or oversized file in the isolated audit directory')
+                count += 1
+                raw = path.read_bytes()
+                require(not any(value in raw for value in SECRET_BYTES), 'Plaintext canary persisted outside explicit env export')
+        require(count > 0, 'No isolated state files to inspect')
+
+    def dispatch_count(self, *, active):
+        status = self.call('blind_mode_status')
+        count = status.get('upstream_dispatch_count')
+        require(status.get('active') is active, 'Blind status did not report the expected top-level active state')
+        require(type(count) is int and count >= 0, 'Missing or invalid upstream transport dispatch count')
+        return count
+
+    def test_T10_blind_gate(self):
+        self.clipboard()
+        with scratch() as (hwnd, _, title), scratch_console() as (pane, _):
+            initial = self.dispatch_count(active=False)
+            frame = self.mcp.request(*tool('desktop_screenshot', hwnd=str(hwnd)))
+            assert_scoped_png(frame, hwnd, title)
+            calibrated = self.dispatch_count(active=False)
+            require(calibrated == initial + 1, 'Transport count did not increment once for the allowed scoped PNG')
+            self.stage_clipboard('RP_STAGE2_BLIND_CLIPBOARD')
+            self.call('blind_mode_enter', reason=REASON)
+            require(self.dispatch_count(active=True) == calibrated, 'Blind entry dispatched upstream')
+            with tempfile.TemporaryDirectory(prefix='second-', dir=self.directory) as second:
+                assert_second_process_rejected(Path(second) / 'state.json', self)
+            require(not Path(second).exists(), 'Rejected second aggregator temporary directory remained')
+            require(self.dispatch_count(active=True) == calibrated, 'Second startup changed the first aggregator state')
+            scoped_image = {'hwnd': str(hwnd), 'detail': 'image', 'mode': 'background', 'confirmImage': True}
+            image_step = {'tool': 'screenshot', 'params': scoped_image}
+            probes = [
+                ('direct screenshot', tool('desktop_screenshot')),
+                ('image observe alias', tool('desktop_observe', hwnd=str(hwnd), mode='image')),
+                ('OCR observe alias', tool('desktop_observe', hwnd=str(hwnd), mode='ocr')),
+                ('text on image-capable route', tool('desktop_observe', hwnd=str(hwnd), mode='text')),
+                ('unknown direct route', tool('stage2_unknown')),
+                ('unprefixed screenshot alias', tool('screenshot', **scoped_image)),
+                ('batch screenshot', tool('desktop_batch', steps=[image_step])),
+                ('batch screenshot alias', tool('desktop_batch', steps=[{'tool': 'desktop_screenshot', 'params': scoped_image}])),
+                ('nested macro', tool('desktop_batch', steps=[{'tool': 'run_macro', 'params': {'steps': [image_step]}}])),
+                ('nested batch', tool('desktop_batch', steps=[{'tool': 'desktop_batch', 'params': {'steps': [image_step]}}])),
+                ('unknown batch route', tool('desktop_batch', steps=[{'tool': 'stage2_unknown', 'params': {}}])),
+                ('clipboard batch route', tool('desktop_batch', steps=[{'tool': 'clipboard', 'params': {'action': 'read'}}])),
+                ('terminal batch route', tool('desktop_batch', steps=[{'tool': 'terminal', 'params': {
+                    'action': 'run', 'paneId': str(pane), 'input': "'RP'+'_DENIED'", 'preferClipboard': False,
+                    'method': 'background', 'source': 'uia', 'until': {'mode': 'pattern', 'pattern': 'RP_DENIED'}}}])),
+                ('direct terminal route', tool('desktop_terminal', command="'RP'+'_DENIED'", pane_id=str(pane), pattern='RP_DENIED')),
+                ('invalid screenshot target', tool('desktop_batch', steps=[{'tool': 'screenshot', 'params': {'hwnd': '0'}}])),
+                ('denied later step', tool('desktop_batch', steps=[*steps_for(hwnd), image_step])),
+            ]
+            # Multiple in-flight requests on one real SDK transport, including an idempotent enter.
+            ids = self.mcp.send_many([request for _, request in probes] + [tool('blind_mode_enter', reason=REASON)])
+            replies = self.mcp.receive(ids)
+            for request_id, (label, _) in zip(ids, probes):
+                assert_denied(replies[request_id][0], label)
+            require(payload(replies[ids[-1]][0]).get('active') is True, 'Concurrent enter lost the lock')
+            require(self.dispatch_count(active=True) == calibrated, 'A denied blind-mode request dispatched upstream')
+            require(self.read_clipboard() == 'RP_STAGE2_BLIND_CLIPBOARD', 'Denied calls changed the dummy clipboard')
+            # Cause a real OS failure, not an injected exception. An exit that
+            # cannot clear the clipboard must not silently disarm the gate.
+            with hold_clipboard():
+                failed_exit = self.mcp.request(*tool('blind_mode_exit', clear_clipboard=True))
+            assert_fixed_failure(failed_exit, 'explicit blind exit with locked clipboard',
+                                 code='CLIPBOARD_CLEANUP_PENDING')
+            state = self.call('blind_mode_status')
+            require(state.get('active') is True and state.get('clipboard_cleanup_pending') is True,
+                    'Failed explicit clear disarmed the lock or failed to record pending cleanup')
+            require(self.read_clipboard() == 'RP_STAGE2_BLIND_CLIPBOARD', 'Failed explicit clear changed the dummy clipboard')
+            assert_denied(self.mcp.request(*tool('desktop_observe', hwnd=str(hwnd), mode='image')), 'after failed exit')
+            require(self.dispatch_count(active=True) == calibrated, 'A failed exit or subsequent denial dispatched upstream')
+            self.call('blind_mode_exit', clear_clipboard=True)
+            self.assert_clipboard_empty()
+            require(self.call('blind_mode_status').get('clipboard_cleanup_pending') is False,
+                    'Verified explicit clear did not resolve pending cleanup')
+            require(self.dispatch_count(active=False) == calibrated, 'Blind exit dispatched upstream')
+            assert_observation(self.call('desktop_observe', hwnd=str(hwnd), mode='text'), hwnd, title)
+            require(self.dispatch_count(active=False) == calibrated + 1, 'Allowed observation did not dispatch exactly once')
+
+            # Race a valid, scoped batch against a transition. The batch may finish
+            # first or be denied, but cannot complete successfully after blind entry.
+            valid = [{'tool': 'sleep', 'params': {'ms': 250}}, *steps_for(hwnd)]
+            batch_id, = self.mcp.send_many([tool('desktop_batch', steps=valid)])
+            time.sleep(.025)
+            enter_id, = self.mcp.send_many([tool('blind_mode_enter', reason=REASON)])
+            replies = self.mcp.receive((batch_id, enter_id))
+            batch, batch_order = replies[batch_id]
+            entered, enter_order = replies[enter_id]
+            require(payload(entered).get('active') is True, 'Racing enter did not activate the lock')
+            if any(isinstance(node, str) and 'BLIND_MODE_ACTIVE' in node for node in walk(batch)):
+                assert_denied(batch, 'racing batch')
+                require(self.dispatch_count(active=True) == calibrated + 1, 'Denied racing batch reached the upstream')
+            else:
+                require(batch_order < enter_order, 'A scoped screenshot batch completed after blind entry')
+                assert_batch(payload(batch), valid, hwnd, title)
+                require(self.dispatch_count(active=True) == calibrated + 2, 'Allowed racing batch did not dispatch exactly once')
+            self.call('blind_mode_exit', clear_clipboard=True)
+            self.assert_clipboard_empty()
+
+    def terminal_redaction(self, name, secret):
+        value = self.export(name, 'RP_S2', secret)
+        # The secret is sourced from an actual vault export, not the MCP request
+        # or the command line; the PowerShell completion marker is echo-immune.
+        with env_value('RP_S2', value), scratch_console() as (hwnd, _):
+            result = self.call('desktop_terminal', command="$env:RP_S2; 'RP'+'_S2_DONE'",
+                               pane_id=str(hwnd), pattern='RP_S2_DONE')
+        match = next((item for item in objects(result) if isinstance(item.get('output'), str)
+                      and item.get('ok') is True and str(item.get('hwnd')) == str(hwnd)), None)
+        require(match is not None, 'Terminal result was not successful and scoped to the disposable pane')
+        require(match.get('completion', {}).get('reason') == 'pattern_matched'
+                and match.get('outputIntegrity') == 'ok', 'Terminal read did not complete with intact pattern output')
+        lines = [line.strip() for line in match['output'].splitlines()]
+        require(lines.count('RP_S2_DONE') == 1 and f'[REDACTED:{name}]' in lines[:lines.index('RP_S2_DONE')],
+                'Missing redacted stdout before the exact completion marker')
+        self.assert_clipboard_empty()
+
+    def test_T11_terminal_redaction(self):
+        self.clipboard()
+        self.capture('TEST_CANARY', CANARY)
+        self.terminal_redaction('TEST_CANARY', CANARY)
+        name = 'TEST_SHORT_TERMINAL'
+        short = self.capture(name, SHORT_TERMINAL)
+        try:
+            require(short.get('last4') == '****', 'Short terminal canary was not masked on capture')
+            self.terminal_redaction(name, SHORT_TERMINAL)
+        finally:
+            # A leak poisons the wire client. Delete via the real local API even
+            # on that path, so this short entry cannot mask unrelated fixtures.
+            require(self.local_vault_call('vault_delete', name).get('ok') is True,
+                    'Could not delete the short terminal canary')
+        entries = self.vault_ok('vault_list').get('entries', [])
+        require({entry['name'] for entry in entries} == {'TEST_CANARY'}, 'Short terminal canary was not removed')
+
+        # An exact JSON-looking string, not a substring in prose, exercises
+        # parse-before-redact behavior. The native window owns that exact title;
+        # the upstream must still yield useful UIA results with a redacted title.
+        name = 'TEST_JSON_SECRET'
+        self.stage_clipboard(JSON_SECRET)
+        require(self.local_vault_call('vault_capture_from_clipboard', name, 'audit', True).get('ok') is True,
+                'Real DPAPI store did not capture the JSON secret')
+        self.assert_clipboard_empty()
+        try:
+            with scratch() as (hwnd, _, title), scratch_title(hwnd, title, JSON_SECRET):
+                frame = self.mcp.request(*tool('desktop_observe', hwnd=str(hwnd), mode='text'))
+                assert_no_images(frame)
+                assert_observation(payload(frame), hwnd, f'[REDACTED:{name}]')
+                parts = frame['result'].get('content', [])
+                require(any(item.get('type') == 'text' and f'[REDACTED:{name}]' in item.get('text', '')
+                            for item in parts), 'Rendered MCP text omitted the JSON-title redaction marker')
+        finally:
+            require(self.local_vault_call('vault_delete', name).get('ok') is True,
+                    'Could not delete the JSON secret after the audit')
+        self.assert_encrypted_files()
+
+    def test_T12_paste(self):
+        self.clipboard()
+        self.capture('TEST_PASTE_CANARY', PASTE)
+        with notepad(self.directory) as (hwnd, editor, owner):
+            # Focus the blank fixture before entering blind mode. No observation
+            # or desktop call follows activation of blind mode; paste is real.
+            if not notepad_has_focus(hwnd, editor):
+                self.call('desktop_windows', action='focus', hwnd=str(hwnd))
+                focus_notepad_editor(hwnd, editor, owner)
+            self.call('blind_mode_enter', reason=REASON)
+            require(self.call('blind_mode_status').get('active') is True, 'Paste fixture did not enter blind mode')
+            require(notepad_has_focus(hwnd, editor) and window_pid(hwnd) == owner and window_pid(editor) == owner,
+                    'The owned Notepad editor must have focus immediately before paste')
+            try:
+                replacement = 'RP_AUDIT_PASTE_LOCK_DUMMY'
+                self.stage_clipboard(replacement)
+                with hold_clipboard():
+                    failure = self.mcp.request(*tool('vault_paste_into_focused', name='TEST_PASTE_CANARY', press_enter=False))
+                assert_fixed_failure(failure, 'clipboard-locked paste')
+                require(self.read_clipboard() == replacement, 'Failed paste did not preserve the prior dummy clipboard write')
+                require(window_pid(hwnd) == owner and user32().IsChild(hwnd, editor) and window_pid(editor) == owner
+                        and edit_value(editor) == '', 'Failed paste changed the owned Notepad editor')
+                self.final_clipboard_cleanup()
+                require(notepad_has_focus(hwnd, editor) and window_pid(hwnd) == owner and window_pid(editor) == owner,
+                        'The owned Notepad editor lost focus before the allowed paste')
+                self.vault_ok('vault_paste_into_focused', name='TEST_PASTE_CANARY', press_enter=False)
+            except Exception:
+                # Keep the owned target open until the aggregator cannot send delayed input.
+                self.mcp.close()
+                raise
+            self.assert_clipboard_empty()
+            require(user32().IsChild(hwnd, editor) and window_pid(editor) == owner,
+                    'The owned Notepad editor changed during paste')
+            require(edit_value(editor) == PASTE, 'Independent Notepad read did not match the exact pasted canary')
+        self.call('blind_mode_exit', clear_clipboard=True)
+        self.assert_clipboard_empty()
+        self.assert_encrypted_files()
+
+    def test_T13_proxy_observe_batch(self):
+        with scratch() as (hwnd, _, title):
+            for label in ('observe', 'batch'):
+                start, size, chars = time.perf_counter(), self.received, self.chars
+                if label == 'observe':
+                    assert_observation(self.call('desktop_observe', hwnd=str(hwnd), mode='text'), hwnd, title)
+                else:
+                    steps = steps_for(hwnd)
+                    assert_batch(self.call('desktop_batch', steps=steps), steps, hwnd, title)
+                require(self.received > size, 'Scoped live request received no wire bytes')
+                print(f'T13 {label}: {(time.perf_counter() - start) * 1000:.2f} ms, '
+                      f'{self.received - size} received B, ~{math.ceil((self.chars - chars) / 4)} tokens', flush=True)
+
+    def test_T14_regression_and_cleanup(self):
+        with self.subtests_environment() as env:
+            scan = self.local_check([sys.executable, 'scripts/secret_scan.py'], env, 30)
+            require(scan == 0, 'Repository secret scan failed')
+            # The explicit pattern prevents recursion; count and skip checks make
+            # skipped Helium or accidentally undiscovered Stage 1 tests fatal.
+            script = ('import sys, unittest\n'
+                      's = unittest.defaultTestLoader.discover("tests", pattern="test_stage1_desktop_touch.py")\n'
+                      'r = unittest.TextTestRunner(verbosity=2).run(s)\n'
+                      'sys.exit(not (r.testsRun == 7 and r.wasSuccessful() and not r.skipped))\n')
+            env['RUSTPILOT_STAGE1_LIVE'] = '1'
+            regression = self.local_check([sys.executable, '-c', script], env, 180)
+            require(regression == 0, 'Full live Stage 1 regression did not pass seven tests with zero skips')
+            print('T14 Stage 1: 7 passed, 0 failures, 0 skips; T5 PASS_RUST_UIA', flush=True)
+        require(not any(path.exists() for path in type(self).directories if path != self.directory),
+                'A previous Stage 2 temporary directory still exists')
+        require(not any(self.directory.iterdir()), 'T14 left files in its temporary directory')
+        self.assert_no_repo_state()
+        print('T14 cleanup: prior temporary directories removed, no repository vault data, secret scan passed', flush=True)
+        require(type(self).passed == {'T8', 'T9', 'T10', 'T11', 'T12', 'T13'},
+                'T14 requires T8–T13 to pass in the same live invocation with zero skips')
+
+    @contextmanager
+    def subtests_environment(self):
+        with tempfile.TemporaryDirectory(prefix='stage1-', dir=self.directory) as value:
+            yield child_env(Path(value) / 'state.json')
+        require(not Path(value).exists(), 'Stage 1 temporary directory was not removed')
+
+    def local_check(self, command, env, timeout):
+        result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, timeout=timeout,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+        for stream in (result.stdout, result.stderr):
+            self.count(stream)  # Local process output, not MCP traffic, for T14.
+            require(not any(value in stream for value in SECRET_BYTES), 'Plaintext canary in regression output')
+        return result.returncode
+
+    def assert_no_repo_state(self):
+        # Inspect names/metadata only, not the contents of any discovered data path.
+        ignored = PROTECTED | {'.git', '.pi', '.venv', 'node_modules'}
+        for parent, dirs, files in os.walk(ROOT, followlinks=False):
+            dirs[:] = [name for name in dirs if name.casefold() not in ignored and not (
+                getattr((Path(parent) / name).lstat(), 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)]
+            for name in files:
+                folded = name.casefold()
+                require(not (folded.startswith('vault' + '.enc') or folded.endswith('.enc')
+                             or ('vault' in folded and folded.endswith('.json'))), 'File resembling persisted vault state found in repository')

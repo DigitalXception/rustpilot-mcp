@@ -70,10 +70,14 @@ def working_path(root, relative):
             return None  # An unstaged deletion still has an index blob to scan.
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & REPARSE:
             raise ValueError("symlink or reparse point refused")
-        predicate = stat.S_ISREG if i == len(relative.parts) - 1 else stat.S_ISDIR
+        is_leaf = i == len(relative.parts) - 1
+        predicate = stat.S_ISREG if is_leaf else stat.S_ISDIR
         if not predicate(info.st_mode):
             raise ValueError("non-regular path refused")
-    return current
+        if is_leaf:
+            if info.st_nlink != 1:
+                raise ValueError("hard-linked working copy refused")
+            return current, info
 
 
 def scan():
@@ -120,9 +124,19 @@ def scan():
             if blobs.stdout.read(1) != b"\n":
                 raise ValueError("invalid index blob terminator")
             try:
-                path = working_path(root, relative)
-                if path is not None:
+                checked = working_path(root, relative)
+                if checked is not None:
+                    path, expected = checked
                     with path.open("rb") as handle:
+                        # Check the opened file before reading any bytes.
+                        opened = os.fstat(handle.fileno())
+                        if (
+                            not stat.S_ISREG(opened.st_mode)
+                            or getattr(opened, "st_file_attributes", 0) & REPARSE
+                            or opened.st_nlink != 1
+                            or not os.path.samestat(expected, opened)
+                        ):
+                            raise ValueError("working copy changed before scanning")
                         if contains_marker(handle):
                             print(f"FAIL: marker in working tree: {display}")
                             failures += 1

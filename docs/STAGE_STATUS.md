@@ -3,7 +3,7 @@
 | Stage | Status | Evidence / next gate |
 | --- | --- | --- |
 | 0 | Scaffolded | [Stage 0 report](STAGE_0_REPORT.md); pass the staged secret scan before publishing. |
-| 1 | Gate pending | [Stage 1 report](STAGE_1_REPORT.md) · [reviewed implementation `002ee3c5a3c95dbe6670246c6e51cc0740e5b558`](https://github.com/DigitalXception/rustpilot-mcp/commit/002ee3c5a3c95dbe6670246c6e51cc0740e5b558). Reviewer: **SHIP for publication only**, not a Stage 1 gate pass. Runtime 10.0.16 x64 verified; loopback discovery and lifecycle verified (`-Action Verify`: 0 running, 1 stopped; no listener after shutdown); manifest SHA-256 and mtime unchanged. T1–T4, T6, T7 passed; T5 `SKIPPED_NOT_RUNNING`. Rerun with credential-free Helium, require zero skips, and obtain independent gate review. |
-| 2 | Not started — blocked | Do not start implementation until the full credential-free Stage 1 live suite passes with zero skips and independent review confirms the architecture gate. |
+| 1 | PASS · reviewer SHIP | [Stage 1 report](STAGE_1_REPORT.md): owned loopback 2.4.6, T1–T7 live 7/7 in 7.737 s, zero skips. T5 `PASS_RUST_UIA` on PID-bound disposable Helium, no CDP. |
+| 2 | In progress | Require live T8–T14, full regression, staged scan and independent security review. |
 | 3 | Not started | Require the Stage 2 security gate before configuring elevation or the tunnel. |
 | 4 | Not started | Require a verified Stage 3 launch and tunnel before the dummy-secret voice test. |

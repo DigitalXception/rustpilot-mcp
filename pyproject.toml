@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rustpilot-mcp"
+version = "0.2.0"
+description = "Loopback Windows accessibility MCP aggregator with a blind-mode privacy gate"
+requires-python = ">=3.12"
+dependencies = [
+    "anyio>=4.5,<5",
+    "fastmcp==2.12.3",
+    "httpx>=0.28.1,<1",
+    "mcp==1.30.0",
+    "pydantic>=2.11,<3",
+    "starlette>=0.46.1,<1",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

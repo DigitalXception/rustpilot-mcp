@@ -2,7 +2,9 @@
 
 **Reviewed implementation:** [`002ee3c5a3c95dbe6670246c6e51cc0740e5b558`](https://github.com/DigitalXception/rustpilot-mcp/commit/002ee3c5a3c95dbe6670246c6e51cc0740e5b558)
 
-**Publication review: SHIP for the implementation and evidence only.** This is not a Stage 1 gate pass. Six checks passed; T5 reported `SKIPPED_NOT_RUNNING`. The user permitted documenting that result, but [the architecture gate](ARCHITECTURE.md#stage-1--verify-the-local-accessibility-server) does not accept a skipped required check. Stage 2 remains blocked until the full live suite runs with credential-free Helium, passes with zero skips, and is independently reviewed.
+**Live gate rerun:** 7 passed, 0 failures, 0 skips (7.737 s). T5 now reports `PASS_RUST_UIA`. The initial publication-only review and `SKIPPED_NOT_RUNNING` result are superseded by this run. The installed Helium binary is named `chrome.exe` and the addon reports `chrome`; filtering only for `helium.exe` missed the installation. The check now verifies Helium product and company metadata, starts an independent temporary profile and checks that exact process, not arbitrary Chromium windows.
+
+**Independent review: SHIP.** The credential-free Stage 1 gate passed 7/7 in 7.737 s with zero skips. T5 emitted only `PASS_RUST_UIA` (4,141.03 ms, 14 B) for the product-verified Helium process launched with its own disposable profile. No CDP was used. This clears the Stage 1 prerequisite for Stage 2, not the Stage 2 privacy gate.
 
 ## Environment and lifecycle
 
@@ -27,17 +29,18 @@ Get-NetTCPConnection -State Listen -LocalPort 23847 | Select-Object LocalAddress
 powershell.exe -NoProfile -NonInteractive -File .\scripts\start_desktop_touch.ps1 -Action Verify # exit 0
 . ./scripts/resolve_python.ps1
 $env:RUSTPILOT_STAGE1_LIVE='1'
+$env:RUSTPILOT_VAULT_PATH=Join-Path ([IO.Path]::GetTempPath()) ("rp-" + [guid]::NewGuid() + ".json")
 try {
     & (Get-StagePython) -m unittest discover -s tests -p test_stage1_desktop_touch.py -v
 } finally {
-    Remove-Item Env:RUSTPILOT_STAGE1_LIVE
+    Remove-Item Env:RUSTPILOT_STAGE1_LIVE, Env:RUSTPILOT_VAULT_PATH
     .\scripts\stop_desktop_touch.ps1
 }
 powershell.exe -NoProfile -NonInteractive -File .\scripts\start_desktop_touch.ps1 -Action Verify # exit 1
 Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq 23847 # no results
 ```
 
-**Complete T5:** Before the live suite, open Helium in a clean test profile with no account, sync, saved credentials, private tabs, or private data. Use a blank tab or a local dummy page, leave the Helium window visible and not minimized or cloaked, and keep it in the foreground. If only T5 needs rerunning, start the server, load the Python resolver and set `RUSTPILOT_STAGE1_LIVE='1'` as above, then run `& (Get-StagePython) -m unittest discover -s tests -p test_stage1_desktop_touch.py -k test_T5_helium -v`. Clear the opt-in, stop the server, and close the test browser afterward. Require `test_T5_helium` to pass (`PASS_RUST_UIA` is the internal verdict), not merely a zero test-runner exit status: `unittest` can exit zero on a skip. To close the gate, capture a full live-suite result with zero skips and obtain independent review.
+**T5:** The fixture launches the installed Helium from `%LOCALAPPDATA%\imput\Helium\Application` on `about:blank`, waits three seconds, and closes only its own process before removing the profile. It never attaches CDP. Missing installation or an unreadable window now fails the live suite. T5 timing includes this lifecycle. The table preserves original T1–T4/T6/T7 measurements; T5 is the live rerun.
 
 T7 runs `python scripts/secret_scan.py`. Repeat it after staging the final changes and before committing or pushing; the recorded run covers only the Git index and the corresponding tracked working copies at the time of that run.
 
@@ -51,7 +54,7 @@ Elapsed wall time covers each measured block, not all fixture setup/teardown. By
 | T2 | PASS — HWND-scoped `screenshot` text on the disposable WinForms fixture; verified enabled UIA button and label, no inline image or OCR fallback | 51.67 | 3,956 | 3,956 | 989 |
 | T3 | PASS — `terminal` ran the benign `Invoke-Stage1Probe` in a disposable PowerShell console; UIA read verified child stdout/version and `RC=0`; keyboard send, no clipboard | 384.31 | 1,189 | 1,187 | 297 |
 | T4 | PASS — `run_macro` batch completed `focus_window` → `keyboard` → scoped `screenshot` text; independently verified the editor held the exact dummy marker | 871.57 | 9,602 | 9,598 | 2,400 |
-| T5 | `SKIPPED_NOT_RUNNING` — no eligible Helium window; fixed local verdict only | 57.61 | 20 | 20 | 5 |
+| T5 | PASS — `PASS_RUST_UIA`, product-verified isolated Helium, no CDP | 4,141.03 | 14 | 14 | 4 |
 | T6 text | PASS — HWND-scoped UIA text, OCR fallback disabled, same scratch fixture as the PNG comparison | 23.79 | 3,956 | 3,956 | 989 |
 | T6 image | PASS — verified HWND-scoped background inline PNG. Text used 88.49% fewer response bytes | 96.44 | 34,359 | 34,356 | 8,589 |
 | T7 | PASS — local secret-scan output below | 128.19 | 95 | 95 | 24 |
@@ -101,9 +104,9 @@ desktop_discover
 desktop_act
 ```
 
-## Stage 2 blockers and privacy warnings
+## Privacy warnings for Stage 2
 
-- **Do not start Stage 2** until the credential-free live suite passes with zero skips and independent review confirms the Stage 1 gate. Loopback readiness and the token comparison are not a privacy boundary. Keep the upstream private; never expose it as an alternate MCP route or tunnel it directly.
+- Loopback readiness and the token comparison are not a privacy boundary. Keep the upstream private; never expose it as an alternate MCP route or tunnel it directly.
 - **Do not treat `screenshot(detail='text')` as a pure Rust UIA or safe dispatch path.** Text can fall back to OCR unless disabled; `ocrFallback='never'` still allows cached UIA or the bridge's PowerShell fallback in 2.4.6, and Chromium titles can skip UIA. `desktop_discover` can also choose non-UIA lanes. Block screenshot/image-capable calls under `blind_mode` before dispatch, regardless of a text label, and fail closed for unknown behavior.
 - **Do not use `diffMode` for scoped testing or privacy.** In v2.4.6 it captures all windows even when an HWND is supplied. T6 deliberately compares scoped text with an explicitly confirmed inline PNG from the same disposable HWND, not a diff.
 - **Cover indirect routes.** Enforce the lock for nested `run_macro`/batch steps as well as top-level calls; reject opaque or unvalidated steps before forwarding. Review thumbnail and by-reference screenshot/resource paths, aliases, cached image access, and concurrent mode transitions. Lack of inline PNG data is not proof that screenshots were not captured or exposed.

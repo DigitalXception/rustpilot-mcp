@@ -74,6 +74,15 @@ class SecretScanTests(unittest.TestCase):
 
         self.assert_scan_fails("marker in working tree")
 
+    def test_rejects_hardlinked_tracked_working_copy(self):
+        with tempfile.TemporaryDirectory(prefix="secret-scan-link-source-") as other:
+            source = Path(other) / "source.txt"
+            source.write_text(CLEAN_TEXT, encoding="utf-8")
+            self.notes.unlink()
+            os.link(source, self.notes)
+
+            self.assert_scan_fails("unsafe or unreadable working-tree path")
+
     def test_rejects_utf16_marker_in_ordinary_file(self):
         self.notes.write_text(f"Example: {SYNTHETIC_API_MARKER}\n", encoding="utf-16")
         self.git("add", "--", self.notes.name)

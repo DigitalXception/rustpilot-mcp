@@ -1,0 +1,635 @@
+"""Private stdio MCP and HWND-scoped helpers for the live Stage 2 gate."""
+
+import ctypes
+from ctypes import wintypes
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+from queue import Empty, Queue
+import re
+import subprocess
+import sys
+from threading import Event, Thread
+import time
+
+from test_stage1_desktop_touch import ROOT, SYSTEM32, WM_CLOSE, WM_GETTEXT, user32, window_pid
+
+CANARY = 'RP_STAGE2_CANARY_9f8e7d6c5b4a_SECRET'
+PASTE = 'RP_STAGE2_PASTE_2a4c6e8f_DUMMY'
+SHORT_TERMINAL = 'm7ZQ4x'
+JSON_KEY, JSON_VALUE = 'RP_AUDIT_JSON_KEY_42', 'RP_AUDIT_JSON_VALUE_53'
+JSON_SECRET = json.dumps({JSON_KEY: JSON_VALUE}, separators=(',', ':'))
+CAPTURE_FAILURE_SECRET = 'RP_AUDIT_FAILED_CAPTURE_641'
+OVERSIZED_PREFIX = 'RP_AUDIT_OVERSIZED_CAPTURE_82'
+SECRETS = (CANARY, PASTE, SHORT_TERMINAL, JSON_SECRET, CAPTURE_FAILURE_SECRET, OVERSIZED_PREFIX)
+# A JSON secret can leak by being parsed into keys/values, even when no bytes
+# represent the complete original string contiguously.
+WIRE_CANARIES = (*SECRETS, JSON_KEY, JSON_VALUE)
+SECRET_BYTES = tuple(value.encode(codec) for value in WIRE_CANARIES
+                     for codec in ('ascii', 'utf-16-le', 'utf-16-be'))
+
+
+class AuditFailure(AssertionError):
+    """Only fixed, payload-free diagnostics can use this exception."""
+
+
+def require(condition, diagnostic):
+    if not condition:
+        raise AuditFailure(diagnostic)
+
+
+def strict_json(raw):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, 'A wire JSON object repeated a field')
+            result[key] = value
+        return result
+
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def walk(value):
+    """Inspect JSON objects, including upstream results serialized as MCP text."""
+    yield value
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from walk(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from walk(item)
+    elif isinstance(value, str) and value.lstrip().startswith(('{', '[', '"')):
+        try:
+            item = json.loads(value)
+        except ValueError:
+            return
+        if isinstance(item, (dict, list, str)):
+            yield from walk(item)
+
+
+def objects(value):
+    return (node for node in walk(value) if isinstance(node, dict))
+
+
+def assert_no_images(value):
+    image_fields = {'image', 'images', 'imagedata', 'imagebase64', 'imageurl', 'imageuri',
+                    'thumbnail', 'thumbnails', 'thumbnailurl', 'captureuri', 'captureid', 'blob'}
+    for node in walk(value):
+        if isinstance(node, dict):
+            require(node.get('type') not in ('image', 'resource', 'resource_link', 'embedded_resource'),
+                    'Unexpected MCP image or resource content')
+            require(not any(re.sub('[^a-z0-9]', '', key.casefold()) in image_fields and item
+                            for key, item in node.items()), 'Unexpected image field in the MCP reply')
+        elif isinstance(node, str):
+            require(not re.search(r'data\s*:\s*image/|image/(?:png|jpeg|gif|webp|bmp|svg)|'
+                                  r'(?:screenshot|blob|file)://|iVBORw0KGgo|/9j/4AAQ|R0lGOD[dh]', node, re.I),
+                    'Unexpected image bytes or screenshot reference')
+
+
+def child_env(data_path):
+    # Don't inherit arbitrary configuration, credentials, Python hooks, or a caller's vault path.
+    allowed = {'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATH', 'PATHEXT',
+               'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)',
+               'PROGRAMDATA', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE'}
+    env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    env.update(RUSTPILOT_VAULT_PATH=str(data_path), PYTHONDONTWRITEBYTECODE='1',
+               PYTHONPATH=str(ROOT / 'src'), PYTHONUTF8='1', APPDATA=str(data_path.parent / 'roaming'),
+               TEMP=str(data_path.parent), TMP=str(data_path.parent))
+    return env
+
+
+class Stdio:
+    """One real FastMCP process, varied in-flight IDs, no subprocess stream logging."""
+
+    def __init__(self, data_path, meter):
+        self.requests = self.order = 0
+        self.meter = meter
+        self.replies = Queue()
+        self.leaked = Event()
+        self.private_path_bytes = ()
+        self.cleanup_exhausted = Event()
+        self.closed = False
+        self.proc = subprocess.Popen([sys.executable, '-m', 'rustpilot_mcp.server'], cwd=ROOT,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, env=child_env(data_path),
+                                     creationflags=subprocess.CREATE_NO_WINDOW)
+        self.threads = [Thread(target=self._read, args=(pipe, wire), daemon=True)
+                        for pipe, wire in ((self.proc.stdout, True), (self.proc.stderr, False))]
+        for thread in self.threads:
+            thread.start()
+
+    def _read(self, pipe, wire):
+        try:
+            for raw in pipe:
+                if wire:
+                    self.meter.count(raw)
+                if (any(value in raw for value in SECRET_BYTES)
+                        or any(value in raw.lower() for value in self.private_path_bytes)):
+                    self.leaked.set()
+                if wire:
+                    self.replies.put(raw if not self.leaked.is_set() else None)
+                elif raw.rstrip(b'\r\n') == b'Rustpilot clipboard cleanup incomplete':
+                    self.cleanup_exhausted.set()  # Keep only the fixed, allowlisted verdict.
+        except OSError:
+            # Surface a closed stdout as a fixed error in the waiting test.
+            pass
+        finally:
+            if wire:
+                self.replies.put(None)
+
+    def watch_private_path(self, path):
+        # The path is allowed only in the request. Guard its native and JSON
+        # spellings on both received streams without logging it.
+        spellings = (str(path), path.as_posix(), json.dumps(str(path))[1:-1])
+        self.private_path_bytes += tuple(spelling.lower().encode(codec) for spelling in spellings
+                                         for codec in ('utf-8', 'utf-16-le', 'utf-16-be'))
+
+    def send_many(self, calls):
+        ids, lines = [], []
+        for method, params in calls:
+            frame = {'jsonrpc': '2.0', 'method': method, 'params': params}
+            if not method.startswith('notifications/'):
+                self.requests += 1
+                ids.append(self.requests)
+                frame['id'] = self.requests
+            lines.append(json.dumps(frame, separators=(',', ':')).encode() + b'\n')
+        self.proc.stdin.write(b''.join(lines))
+        self.proc.stdin.flush()
+        return ids
+
+    def receive(self, ids):
+        pending, replies = set(ids), {}
+        deadline = time.monotonic() + 55
+        while pending:
+            try:
+                line = self.replies.get(timeout=max(0, deadline - time.monotonic()))
+            except Empty:
+                raise AuditFailure('Timed out waiting for the aggregator') from None
+            require(not self.leaked.is_set(), 'Protected fixture data appeared on a subprocess stream')
+            require(line is not None, 'Aggregator closed stdout before replying')
+            frame = strict_json(line)
+            require(isinstance(frame, dict) and frame.get('jsonrpc') == '2.0', 'Invalid MCP frame')
+            require(not any(secret in node for node in walk(frame) if isinstance(node, str)
+                            for secret in WIRE_CANARIES), 'Plaintext secret appeared in decoded MCP content')
+            if 'id' not in frame:
+                require('method' in frame, 'Invalid unsolicited MCP frame')
+                continue
+            ident = frame['id']
+            require(type(ident) is int and ident in pending and ('result' in frame) != ('error' in frame),
+                    'Invalid or unexpected MCP response ID')
+            self.order += 1
+            replies[ident] = (frame, self.order)
+            pending.remove(ident)
+        return replies
+
+    def request(self, method, params):
+        ident, = self.send_many([(method, params)])
+        return self.receive([ident])[ident][0]
+
+    def initialize(self):
+        info = self.request('initialize', {'protocolVersion': '2025-11-25', 'capabilities': {},
+                                          'clientInfo': {'name': 'rustpilot-stage2-audit', 'version': '1'}})
+        value = info.get('result', {})
+        require(value.get('protocolVersion') in ('2025-11-25', '2025-06-18', '2025-03-26')
+                and 'tools' in value.get('capabilities', {}), 'Incompatible aggregator initialization')
+        self.send_many([('notifications/initialized', {})])
+
+    def close(self, *, graceful=False):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            try:
+                self.proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            forced = False
+            try:
+                status = self.proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                forced = True
+                self.proc.kill()
+                status = self.proc.wait(timeout=5)
+            for thread in self.threads:
+                thread.join(timeout=3)
+                require(not thread.is_alive(), 'Aggregator left a subprocess pipe open')
+            require(not self.leaked.is_set(), 'Protected fixture data appeared on a subprocess stream')
+            if graceful:
+                require(not forced and status == 0, 'Aggregator did not exit cleanly on stdio EOF')
+        finally:
+            self.proc.stdout.close()
+            self.proc.stderr.close()
+
+
+def assert_second_process_rejected(data_path, meter):
+    # Keep stdin open: a second instance that merely waits for input, rather
+    # than refusing startup, must fail. Do not send it any request or desktop input.
+    with subprocess.Popen([sys.executable, '-m', 'rustpilot_mcp.server'], cwd=ROOT,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=child_env(data_path), creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate(timeout=5)
+            raise AuditFailure('A second aggregator did not reject startup while the first was alive') from None
+        stdout, stderr = proc.communicate(timeout=5)
+        meter.count(stdout)
+        require(proc.returncode == 2 and not stdout and stderr.rstrip(b'\r\n') == b'RUSTPILOT_ALREADY_RUNNING',
+                'Second aggregator did not emit only the documented refusal and exit code')
+        require(not data_path.exists(), 'Rejected second aggregator created its isolated state file')
+
+
+@contextmanager
+def pin_test_file(path, *, lock_byte=None, shared=False):
+    """Deny write opens, or use a real exclusive/shared Win32 byte-range lock."""
+    class Overlapped(ctypes.Structure):
+        _fields_ = [('internal', ctypes.c_size_t), ('internal_high', ctypes.c_size_t),
+                    ('offset', wintypes.DWORD), ('offset_high', wintypes.DWORD), ('event', wintypes.HANDLE)]
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                   wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.LockFileEx.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                                  wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(Overlapped))
+    kernel.UnlockFileEx.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                                    wintypes.DWORD, ctypes.POINTER(Overlapped))
+    # A read-only handle is compatible with the exporter's write-sharing policy.
+    share = 1 if lock_byte is None else 3  # FILE_SHARE_READ [| FILE_SHARE_WRITE]
+    handle = kernel.CreateFileW(str(path), 0x80000000, share, None, 3, 0x00200000, None)
+    require(handle and handle != ctypes.c_void_p(-1).value, 'Could not acquire the owned test-file handle')
+    try:
+        if lock_byte is None:
+            yield
+        else:
+            require(0 <= lock_byte < 2**32, 'Owned export lock offset was out of bounds')
+            offset = Overlapped(offset=lock_byte)
+            # Shared allows both the original reader and exporter to read this
+            # byte, but forbids writes to it through other handles.
+            flags = 1 if shared else (1 | 2)  # FAIL_IMMEDIATELY [| EXCLUSIVE_LOCK]
+            require(kernel.LockFileEx(handle, flags, 0, 1, 0, ctypes.byref(offset)),
+                    'Could not lock a byte in the owned export destination')
+            try:
+                yield
+            finally:
+                require(kernel.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(offset)),
+                        'Could not unlock the byte in the owned export destination')
+    finally:
+        require(kernel.CloseHandle(handle), 'Could not release the owned test-file handle')
+
+
+@contextmanager
+def scratch_title(hwnd, original, changed):
+    """Set an exact synthetic title only on the already-owned WinForms window."""
+    api = user32()
+    owner = window_pid(hwnd)
+    require(owner and api.FindWindowW(None, original) == hwnd, 'Scratch title fixture lost its target')
+
+    def set_title(title):
+        result = ctypes.c_size_t()
+        buf = ctypes.create_unicode_buffer(title)
+        require(window_pid(hwnd) == owner and api.SendMessageTimeoutW(
+            hwnd, 0x000C, 0, ctypes.cast(buf, ctypes.c_void_p), 0x0002, 1000, ctypes.byref(result)),
+            'Could not set the owned scratch window title')
+        require(result.value and api.FindWindowW(None, title) == hwnd, 'Owned scratch title did not update')
+
+    try:
+        set_title(changed)
+        yield
+    finally:
+        set_title(original)
+
+
+def tool(tool_name, /, **args):
+    return 'tools/call', {'name': tool_name, 'arguments': args}
+
+
+@contextmanager
+def clipboard_open(owner=None):
+    api = user32()
+    api.OpenClipboard.argtypes = (wintypes.HWND,)
+    deadline = time.monotonic() + .4
+    while not api.OpenClipboard(owner):
+        require(time.monotonic() < deadline, 'Could not open the live audit clipboard')
+        time.sleep(.01)
+    try:
+        yield api
+    finally:
+        api.CloseClipboard()
+
+
+@contextmanager
+def hold_clipboard():
+    api = user32()
+    api.CreateWindowExW.argtypes = (wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND,
+                                   wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID)
+    api.CreateWindowExW.restype = wintypes.HWND
+    api.DestroyWindow.argtypes = (wintypes.HWND,)
+    api.GetOpenClipboardWindow.restype = wintypes.HWND
+    owner = api.CreateWindowExW(0, 'STATIC', None, 0, 0, 0, 0, 0, None, None, None, None)
+    require(owner, 'Could not create the owned hidden clipboard lock window')
+    try:
+        with clipboard_open(owner):
+            require(api.GetOpenClipboardWindow() == owner, 'Clipboard fault injector did not own the open clipboard')
+            yield
+            require(api.GetOpenClipboardWindow() == owner, 'Clipboard fault injector lost the open clipboard')
+    finally:
+        api.DestroyWindow(owner)
+
+
+@contextmanager
+def threaded_clipboard_hold():
+    """Own the real Win32 clipboard on a separate fixture thread until signalled."""
+    acquired, release, status = Event(), Event(), Queue(maxsize=1)
+
+    def lock_worker():
+        try:
+            with hold_clipboard():
+                acquired.set()
+                if not release.wait(timeout=15):
+                    raise AuditFailure('Clipboard lock fixture exceeded its safety timeout')
+            status.put(True)
+        except Exception:
+            status.put(False)
+
+    thread = Thread(target=lock_worker, daemon=True)
+    thread.start()
+    try:
+        require(acquired.wait(timeout=2), 'Separate fixture thread could not acquire the clipboard lock')
+        yield
+    finally:
+        release.set()
+        thread.join(timeout=3)
+        require(not thread.is_alive() and not status.empty() and status.get_nowait() is True,
+                'Separate fixture thread could not cleanly release its clipboard lock')
+
+
+def clipboard_empty():
+    with clipboard_open() as api:
+        return api.CountClipboardFormats() == 0
+
+
+def contended_replacement_format(*, publish=False):
+    """Publish or verify a synthetic, non-text replacement owned by the fixture.
+
+    On publish, the caller already holds the clipboard across the timer deadline;
+    replacing it before release makes the race deterministic.
+    """
+    api = user32()
+    api.RegisterClipboardFormatW.argtypes = (wintypes.LPCWSTR,)
+    api.RegisterClipboardFormatW.restype = wintypes.UINT
+    api.IsClipboardFormatAvailable.argtypes = (wintypes.UINT,)
+    fmt = api.RegisterClipboardFormatW('RustpilotStage2AuditSyntheticReplacement')
+    require(fmt, 'Could not register the synthetic replacement format')
+    if not publish:
+        with clipboard_open():
+            return api.CountClipboardFormats() == 1 and api.IsClipboardFormatAvailable(fmt)
+
+    require(api.EmptyClipboard(), 'Could not clear the clipboard for a synthetic replacement')
+    _publish_owned_format(api, fmt, b'\0' * 4)
+
+
+def _publish_owned_format(api, fmt, data):
+    kernel = ctypes.windll.kernel32
+    kernel.GlobalAlloc.argtypes = (wintypes.UINT, ctypes.c_size_t)
+    kernel.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel.GlobalFree.argtypes = (wintypes.HGLOBAL,)
+    kernel.GlobalFree.restype = wintypes.HGLOBAL
+    kernel.GlobalLock.argtypes = (wintypes.HGLOBAL,)
+    kernel.GlobalLock.restype = ctypes.c_void_p
+    kernel.GlobalUnlock.argtypes = (wintypes.HGLOBAL,)
+    api.SetClipboardData.argtypes = (wintypes.UINT, wintypes.HANDLE)
+    api.SetClipboardData.restype = wintypes.HANDLE
+    # GMEM_MOVEABLE | GMEM_ZEROINIT; the OS owns the buffer after successful publication.
+    handle = kernel.GlobalAlloc(0x42, len(data))
+    require(handle, 'Could not allocate the synthetic clipboard format')
+    try:
+        address = kernel.GlobalLock(handle)
+        require(address, 'Could not write the synthetic clipboard format')
+        try:
+            ctypes.memmove(address, data, len(data))
+        finally:
+            kernel.GlobalUnlock(handle)
+        require(api.SetClipboardData(fmt, handle), 'Could not publish the synthetic clipboard format')
+        handle = None
+    finally:
+        if handle:
+            kernel.GlobalFree(handle)
+
+
+def stage_oversized_clipboard():
+    """Publish bounded synthetic Unicode too large for the public capture reader."""
+    api = user32()
+    api.RegisterClipboardFormatW.argtypes = (wintypes.LPCWSTR,)
+    api.RegisterClipboardFormatW.restype = wintypes.UINT
+    api.IsClipboardFormatAvailable.argtypes = (wintypes.UINT,)
+    # Above both the documented 65,536 UTF-16 units and the reader's larger
+    # defensive byte cap. The normal test-side write helper rejects this input.
+    text = (OVERSIZED_PREFIX + 'X' * (256 * 1024) + '\0').encode('utf-16-le')
+    with hold_clipboard():
+        require(api.EmptyClipboard(), 'Could not prepare the oversized capture fixture')
+        for name in ('ExcludeClipboardContentFromMonitorProcessing', 'CanIncludeInClipboardHistory',
+                     'CanUploadToCloudClipboard'):
+            fmt = api.RegisterClipboardFormatW(name)
+            require(fmt, 'Could not register the oversized capture opt-out format')
+            _publish_owned_format(api, fmt, b'\0' * 4)
+        _publish_owned_format(api, 13, text)  # CF_UNICODETEXT
+    with clipboard_open():
+        require(api.IsClipboardFormatAvailable(13), 'Oversized capture fixture was not published as Unicode text')
+
+
+def assert_os_clipboard_receipt(write):
+    """Confirm the actual OS owner and bytes for this fixture's receipt only."""
+    api = user32()
+    api.GetClipboardOwner.restype = wintypes.HWND
+    api.GetClipboardData.argtypes = (wintypes.UINT,)
+    api.GetClipboardData.restype = wintypes.HANDLE
+    kernel = ctypes.windll.kernel32
+    kernel.GlobalSize.argtypes = (wintypes.HGLOBAL,)
+    kernel.GlobalSize.restype = ctypes.c_size_t
+    kernel.GlobalLock.argtypes = (wintypes.HGLOBAL,)
+    kernel.GlobalLock.restype = ctypes.c_void_p
+    kernel.GlobalUnlock.argtypes = (wintypes.HGLOBAL,)
+    with clipboard_open():
+        require(api.GetClipboardOwner() == write.owner, 'The published receipt did not own the audit clipboard')
+        handle = api.GetClipboardData(write.format_id)
+        require(handle and kernel.GlobalSize(handle) >= len(write.nonce), 'The OS clipboard lacked the published receipt')
+        address = kernel.GlobalLock(handle)
+        require(address, 'Could not read the OS clipboard receipt')
+        try:
+            require(ctypes.string_at(address, len(write.nonce)) == write.nonce,
+                    'The OS clipboard receipt did not match the registered audit receipt')
+        finally:
+            kernel.GlobalUnlock(handle)
+
+
+def clipboard_history_flags():
+    """Inspect only opt-out metadata for the test's own prior vault copy."""
+    api = user32()
+    kernel = ctypes.windll.kernel32
+    api.RegisterClipboardFormatW.argtypes = (wintypes.LPCWSTR,)
+    api.RegisterClipboardFormatW.restype = wintypes.UINT
+    api.GetClipboardData.argtypes = (wintypes.UINT,)
+    api.GetClipboardData.restype = wintypes.HANDLE
+    kernel.GlobalLock.argtypes = (wintypes.HGLOBAL,)
+    kernel.GlobalLock.restype = ctypes.c_void_p
+    kernel.GlobalSize.argtypes = (wintypes.HGLOBAL,)
+    kernel.GlobalSize.restype = ctypes.c_size_t
+    kernel.GlobalUnlock.argtypes = (wintypes.HGLOBAL,)
+    with clipboard_open():
+        for name in ('ExcludeClipboardContentFromMonitorProcessing', 'CanIncludeInClipboardHistory',
+                     'CanUploadToCloudClipboard'):
+            handle = api.GetClipboardData(api.RegisterClipboardFormatW(name))
+            require(handle and kernel.GlobalSize(handle) >= 4, 'Missing clipboard history/cloud opt-out format')
+            pointer = kernel.GlobalLock(handle)
+            require(pointer, 'Could not read clipboard history/cloud opt-out format')
+            try:
+                require(ctypes.c_uint32.from_address(pointer).value == 0,
+                        'Copied secret did not opt out of history/cloud sync')
+            finally:
+                kernel.GlobalUnlock(handle)
+
+
+def notepad_pids():
+    # Filter names/PIDs only. Never inspect Notepad window titles or read a restored tab.
+    result = subprocess.run([str(SYSTEM32 / 'tasklist.exe'), '/FI', 'IMAGENAME eq notepad.exe',
+                             '/FO', 'CSV', '/NH'], capture_output=True, timeout=5,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    require(result.returncode == 0, 'Could not verify Notepad process isolation')
+    return {int(match) for match in re.findall(rb'^"notepad\.exe","([0-9]+)"',
+                                              result.stdout, flags=re.M | re.I)}
+
+
+def edit_value(editor, wanted=None):
+    """Read/clear only the owned child control, without using UIA or clipboard."""
+    buf = ctypes.create_unicode_buffer(128)
+    length = ctypes.c_size_t()
+    api = user32()
+    if wanted == '':
+        for message, data in ((0x000C, ctypes.cast(buf, ctypes.c_void_p)),
+                              (0x00CD, None), (0x00B9, None)):  # SETTEXT, EMPTYUNDOBUFFER, SETMODIFY
+            api.SendMessageTimeoutW(editor, message, 0, data, 0x0002, 1000, ctypes.byref(length))
+    require(api.SendMessageTimeoutW(editor, WM_GETTEXT, len(buf), buf, 0x0002, 1000, ctypes.byref(length)),
+            'Notepad editor did not respond to scoped WM_GETTEXT')
+    return buf.value
+
+
+def notepad_has_focus(hwnd, editor):
+    class GuiThreadInfo(ctypes.Structure):
+        _fields_ = [('cbSize', wintypes.DWORD), ('flags', wintypes.DWORD),
+                    *((name, wintypes.HWND) for name in ('active', 'focus', 'capture', 'menu', 'move', 'caret')),
+                    ('rect', wintypes.RECT)]
+
+    api = user32()
+    api.GetForegroundWindow.restype = wintypes.HWND
+    api.GetGUIThreadInfo.argtypes = (wintypes.DWORD, ctypes.POINTER(GuiThreadInfo))
+    info = GuiThreadInfo(cbSize=ctypes.sizeof(GuiThreadInfo))
+    return (api.GetForegroundWindow() == hwnd and api.GetGUIThreadInfo(0, ctypes.byref(info))
+            and info.active == hwnd and (info.focus == editor or api.IsChild(editor, info.focus)))
+
+
+def focus_notepad_editor(hwnd, editor, owner):
+    """Set focus only within the already foreground, PID-pinned fixture."""
+    if notepad_has_focus(hwnd, editor):
+        return
+    api = user32()
+    api.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+    api.PeekMessageW.argtypes = (ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT,
+                                 wintypes.UINT, wintypes.UINT)
+    api.SetFocus.argtypes = (wintypes.HWND,)
+    api.SetFocus.restype = wintypes.HWND
+
+    def is_owned_foreground():
+        return (api.GetForegroundWindow() == hwnd and window_pid(hwnd) == owner
+                and api.IsChild(hwnd, editor) and window_pid(editor) == owner)
+
+    require(is_owned_foreground(), 'The scoped Notepad focus request did not foreground its owned window')
+    # PeekMessage creates the current thread's message queue if necessary. Attach
+    # only to the known editor's GUI thread and detach before any paste request.
+    api.PeekMessageW(ctypes.byref(wintypes.MSG()), None, 0, 0, 0)
+    local = ctypes.windll.kernel32.GetCurrentThreadId()
+    target = api.GetWindowThreadProcessId(editor, None)
+    require(target and api.AttachThreadInput(local, target, True), 'Could not bind the owned Notepad input queue')
+    try:
+        require(is_owned_foreground(), 'Owned Notepad changed before focusing the editor')
+        api.SetFocus(editor)
+    finally:
+        require(api.AttachThreadInput(local, target, False), 'Could not detach from the owned Notepad input queue')
+    deadline = time.monotonic() + .5
+    while is_owned_foreground() and not notepad_has_focus(hwnd, editor) and time.monotonic() < deadline:
+        time.sleep(.02)
+    require(is_owned_foreground() and notepad_has_focus(hwnd, editor),
+            'Could not establish focus in the owned Notepad text editor')
+
+
+@contextmanager
+def notepad(directory):
+    require(not notepad_pids(), 'Close all Notepad processes before the isolated live test')
+    doc = directory / (directory.name + '.txt')
+    doc.touch(exist_ok=False)
+    api = user32()
+    proc = subprocess.Popen([str(SYSTEM32 / 'notepad.exe'), str(doc)], cwd=directory,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    hwnd = editor = owner = None
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            # Only match the unique new filename; do not enumerate window titles.
+            hwnd = (api.FindWindowW('Notepad', doc.name + ' - Notepad')
+                    or api.FindWindowW('Notepad', doc.stem + ' - Notepad'))
+            if hwnd:
+                candidate = window_pid(hwnd)
+                require(candidate in notepad_pids(), 'New Notepad window failed process identity check')
+                owner = candidate
+                break
+            time.sleep(.05)
+        require(owner, 'Did not find an isolated Notepad window for the test file')
+        callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        api.EnumChildWindows.argtypes = (wintypes.HWND, callback_type, wintypes.LPARAM)
+        api.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+        editors = []
+
+        @callback_type
+        def visit(child, _):
+            name = ctypes.create_unicode_buffer(128)
+            api.GetClassNameW(child, name, len(name))
+            if window_pid(child) == owner and name.value.casefold() in ('edit', 'richeditd2dpt'):
+                editors.append(child)
+            return True
+
+        api.EnumChildWindows(hwnd, visit, 0)
+        require(len(editors) == 1, 'Isolated Notepad does not have one unambiguous native editor')
+        editor = editors[0]
+        require(edit_value(editor) == '', 'Isolated Notepad file was not initially blank')
+        yield hwnd, editor, owner
+    finally:
+        try:
+            if owner and window_pid(hwnd) == owner:
+                try:
+                    if editor and api.IsChild(hwnd, editor) and window_pid(editor) == owner:
+                        if edit_value(editor):
+                            undo = ctypes.c_size_t()
+                            api.SendMessageTimeoutW(editor, 0x0304, 0, None, 0x0002, 1000, ctypes.byref(undo))
+                        require(edit_value(editor, '') == '', 'Could not clear the owned Notepad editor')
+                finally:
+                    api.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            deadline = time.monotonic() + 5
+            while notepad_pids() and time.monotonic() < deadline:
+                time.sleep(.08)
+            require(not notepad_pids(), 'Notepad was not cleanly closed')
+        finally:
+            # A redirected modern Notepad may have a different PID. Only stop
+            # that process if it still owns the unique window claimed above.
+            if owner and owner != proc.pid and window_pid(hwnd) == owner:
+                subprocess.run([str(SYSTEM32 / 'taskkill.exe'), '/PID', str(owner), '/T', '/F'],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+            doc.unlink(missing_ok=True)

@@ -10,7 +10,8 @@ from pathlib import Path
 import os
 import shutil
 import subprocess
-import unittest
+import tempfile
+import time
 
 
 _ADDON = (
@@ -24,8 +25,9 @@ _PROBE = r'''
 import { createRequire } from 'node:module';
 
 const hasText = value => typeof value === 'string' && value.trim().length > 0;
-const isHeliumExe = name => typeof name === 'string' &&
-  name.split(/[\\/]/).pop().toLowerCase() === 'helium.exe';
+// Only the live process launched from the product-verified Helium binary.
+const isHelium = p => p.pid === Number(process.argv[3]) &&
+  /^chrome(?:\.exe)?$/i.test(p.processName);
 const controls = new Set([
   'Button', 'CheckBox', 'ComboBox', 'Edit', 'Hyperlink', 'MenuItem',
   'RadioButton', 'TabItem', 'TreeItem',
@@ -47,7 +49,7 @@ async function probe() {
     if (!hwnd || !native.win32IsWindowVisible(hwnd) || native.win32IsWindowCloaked(hwnd)) continue;
     const before = identity(hwnd);
     // Titles are page-controlled in browsers, not proof of executable identity.
-    if (!isHeliumExe(before.process.processName)) continue;
+    if (!isHelium(before.process)) continue;
     const title = native.win32GetWindowText(hwnd);
     if (hasText(title)) {
       target = { hwnd, before, title };
@@ -71,7 +73,7 @@ async function probe() {
   });
 
   const after = identity(hwnd);
-  if (!isHeliumExe(after.process.processName) || after.processId !== before.processId ||
+  if (!isHelium(after.process) || after.processId !== before.processId ||
       after.process.pid !== before.processId || after.threadId !== before.threadId ||
       after.windowClass !== before.windowClass || after.process.processStartTimeMs !== started) {
     return 'WINDOW_CHANGED';
@@ -103,7 +105,41 @@ _FAILURES = {
 
 
 def check_helium(client):
-    """Confirm a Helium window is UIA-readable and survives; return no UI data."""
+    """Never target a user's open tabs, even when Helium is already running."""
+    exe = Path(os.environ['LOCALAPPDATA']) / 'imput/Helium/Application/chrome.exe'
+    ps = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    check = ("$v=(Get-Item -LiteralPath ($env:LOCALAPPDATA + "
+             "'\\imput\\Helium\\Application\\chrome.exe')).VersionInfo; "
+             "if ($v.ProductName -ne 'Helium' -or $v.CompanyName -ne 'The Helium Authors') {exit 1}")
+    if not exe.is_file() or subprocess.run([ps, '-NoProfile', '-Command', check],
+                                           capture_output=True, timeout=10).returncode:
+        raise AssertionError('Installed Helium product identity not verified')
+    with tempfile.TemporaryDirectory(prefix='rp-helium-') as profile:
+        browser = subprocess.Popen([exe, '--user-data-dir=' + profile, '--no-first-run',
+                                    '--no-default-browser-check', '--disable-sync', '--disable-extensions',
+                                    '--disable-background-networking', '--force-renderer-accessibility',
+                                    'about:blank'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            time.sleep(3)
+            if browser.poll() is not None:
+                raise AssertionError('Isolated Helium did not launch')
+            _read_controls(client, browser.pid)
+            if browser.poll() is not None:
+                raise AssertionError('Helium exited during probe')
+        finally:
+            if browser.poll() is None:
+                subprocess.run([ps, '-NoProfile', '-Command',
+                                f'(Get-Process -Id {browser.pid}).CloseMainWindow()'],
+                               capture_output=True, timeout=10)
+                try:
+                    browser.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    browser.kill()
+                    browser.wait(timeout=5)
+            time.sleep(.5)  # Allow browser helpers to release the disposable profile.
+
+
+def _read_controls(client, pid):
     node = shutil.which('node')
     if node is None or not _ADDON.is_file():
         raise AssertionError('T5 requires Node and the installed v2.4.6 Windows Rust addon')
@@ -112,7 +148,7 @@ def check_helium(client):
     env = {key: os.environ[key] for key in ('SystemRoot', 'WINDIR') if key in os.environ}
     try:
         probe = subprocess.run(
-            [node, '--input-type=module', '-', str(_ADDON)], input=_PROBE.encode('utf-8'),
+            [node, '--input-type=module', '-', str(_ADDON), str(pid)], input=_PROBE.encode('utf-8'),
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=20,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
@@ -126,6 +162,6 @@ def check_helium(client):
     # Measure only the allowlisted local verdict, never native diagnostics or UI content.
     client._count(verdict + b'\n')
     if verdict == b'SKIPPED_NOT_RUNNING':
-        raise unittest.SkipTest('SKIPPED_NOT_RUNNING')
+        raise AssertionError('No eligible isolated Helium window')
     if verdict in _FAILURES:
         raise AssertionError(_FAILURES[verdict])
