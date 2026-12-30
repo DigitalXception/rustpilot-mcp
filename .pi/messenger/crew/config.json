@@ -1,0 +1,8 @@
+{
+  "coordination": "minimal",
+  "dependencies": "strict",
+  "work": {
+    "maxAttemptsPerTask": 3,
+    "stopOnBlock": true
+  }
+}

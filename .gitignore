@@ -1,0 +1,25 @@
+# Credentials and runtime artifacts
+.env
+.env.*
+*.enc
+*.key
+*vault*.json
+*vault*
+key[.]enc.*
+node_modules/
+__pycache__/
+.venv/
+dist/
+logs/
+*.log
+tmp/
+
+# Machine-local Pi compatibility config, state, and diagnostics
+/.pi/settings.json
+/.pi/npm/
+/.pi/subagents/
+/.pi/messenger/*
+!/.pi/messenger/crew/
+/.pi/messenger/crew/*
+!/.pi/messenger/crew/config.json
+/docs/BLOCKER_STAGE_*.md
