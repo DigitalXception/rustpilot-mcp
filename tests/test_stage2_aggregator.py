@@ -7,10 +7,8 @@ do not interact with the desktop during the gate. No tunnel or CDP is used.
 
 import base64
 from contextlib import contextmanager
-import math
 import os
 from pathlib import Path
-import re
 import stat
 import struct
 import subprocess
@@ -23,7 +21,7 @@ import zlib
 
 from stage2_live_support import (
     AuditFailure, CANARY, CAPTURE_FAILURE_SECRET, JSON_SECRET, PASTE, SECRET_BYTES, SECRETS,
-    SHORT_TERMINAL, Stdio, assert_no_images, assert_os_clipboard_receipt,
+    SHORT_TERMINAL, Stdio, WireMeter, assert_no_images, assert_os_clipboard_receipt,
     assert_second_process_rejected, child_env,
     clipboard_empty, clipboard_history_flags, contended_replacement_format, edit_value,
     focus_notepad_editor, hold_clipboard,
@@ -93,13 +91,6 @@ def payload(frame):
     require(isinstance(result.get('structuredContent'), dict) and result.get('content') == [],
             'Expected exactly one structured payload and empty content')
     return result['structuredContent']
-
-
-def is_tool_error(frame):
-    result = frame.get('result', {})
-    return ('error' in frame or result.get('isError') is True
-            or any(item.get('ok') is False and ('error' in item or 'code' in item)
-                   for item in objects(result)))
 
 
 def assert_fixed_failure(frame, label, *, code='VAULT_ERROR'):
@@ -180,8 +171,9 @@ def assert_scoped_png(frame, hwnd, title):
 
 def assert_denied(frame, label):
     assert_no_images(frame)
-    require(is_tool_error(frame) and any(re.search(r'\bBLIND_MODE_ACTIVE\b', s) for s in walk(frame)
-                                         if isinstance(s, str)), f'Blind denial missing for {label}')
+    result = frame.get('result', {})
+    require(result.get('isError') is True and result.get('structuredContent') == {
+        'ok': False, 'code': 'BLIND_MODE_ACTIVE'}, f'Blind denial missing for {label}')
 
 
 def regular_file(path):
@@ -229,6 +221,40 @@ def assert_batch(result, steps, hwnd, title):
                                   for i, (row, step) in enumerate(zip(rows, steps))),
             'Live batch did not report successful ordered results')
     assert_observation(rows[-1], hwnd, title)
+
+
+def race_pair(mcp, first, second, *before_waiter):
+    holder, = mcp.send_many([first])
+    mcp.expect_marks(*before_waiter)
+    waiter, = mcp.send_many([second])
+    mcp.expect_marks('contended')
+    replies = mcp.receive([holder, waiter])
+    require(replies[holder][1] < replies[waiter][1], 'Racing MCP results arrived out of order')
+    return replies[holder][0], replies[waiter][0]
+
+
+def exercise_gate(mcp, hwnd, *, clear_clipboard):
+    # First five tool calls of the scripted process. Two fresh reads keep
+    # the entire batch observable without invoking keyboard, focus or image.
+    steps = [steps_for(hwnd)[-1] for _ in range(2)]
+    batch = tool('desktop_batch', steps=steps)
+    enter = tool('blind_mode_enter', reason=REASON)
+    exit_call = tool('blind_mode_exit', clear_clipboard=clear_clipboard)
+    allowed, entered = race_pair(mcp, batch, enter, 'acquired-batch', 'write-native')
+    mcp.expect_marks('matched', 'write-native', 'matched', 'leaving-batch-open',
+                     'acquired-enter', 'leaving-enter-blind')
+    require(payload(entered).get('active') is True, 'Waiting entry did not take effect')
+    require(payload(mcp.request(*exit_call)).get('active') is False, 'First racing exit failed')
+    mcp.expect_marks('acquired-exit', 'leaving-exit-open')
+    entered, denied = race_pair(mcp, enter, batch, 'acquired-enter')
+    mcp.expect_marks('leaving-enter-blind', 'acquired-batch', 'leaving-batch-blind')
+    require(payload(entered).get('active') is True, 'Leading entry did not take effect')
+    assert_denied(denied, 'waiting batch')
+    state = payload(mcp.request(*tool('blind_mode_status')))
+    require(state.get('active') is True and state.get('upstream_dispatch_count') == 2,
+            'Expected exactly two native dispatches, both from the leading batch')
+    require(payload(mcp.request(*exit_call)).get('active') is False, 'Second racing exit failed')
+    return payload(allowed), steps
 
 
 class MeteredResult:
@@ -284,24 +310,25 @@ class Live(unittest.TestCase):
             return super().run(result)
         original = self.defaultTestResult() if result is None else result
         sanitized = MeteredResult(original)
-        self.received = self.chars = 0
-        started = time.perf_counter()
         label = 'T' + str(int(self._testMethodName.split('_')[1][1:]))
+        self.meter = WireMeter(label)
+        self.started = time.perf_counter()
         try:
             super().run(sanitized)
         finally:
             if sanitized.passed:
                 type(self).passed.add(label)
-            ms = (time.perf_counter() - started) * 1000
-            print(f'{label} {"PASS" if sanitized.passed else "FAIL"}: {ms:.2f} ms, '
-                  f'{self.received} received B, ~{math.ceil(self.chars / 4)} tokens', flush=True)
+            finished = time.perf_counter()
+            if label == 'T9' and hasattr(self, 'cleanup_started'):
+                print(f'T9 fixture setup_ms={(self.setup_done - self.started) * 1000:.2f} '
+                      f'cleanup_ms={(finished - self.cleanup_started) * 1000:.2f}', flush=True)
+            print(f'{label} {"PASS" if sanitized.passed else "FAIL"}: '
+                  f'total_ms={(finished - self.started) * 1000:.2f} '
+                  f'received_B={self.meter.received} est_text_tokens={(self.meter.text_chars + 3) // 4}', flush=True)
         return original
 
-    def count(self, raw):
-        if len(raw) > 8000 and not self._testMethodName.startswith('test_T14'):
-            print(f'FLAG: MCP response exceeds 8000 bytes: {len(raw)} B', flush=True)
-        self.received += len(raw)
-        self.chars += len(raw.decode('utf-8', errors='replace'))
+    def tearDown(self):
+        self.cleanup_started = time.perf_counter()
 
     def setUp(self):
         require(sys.platform == 'win32' and sys.version_info[:2] == (3, 12),
@@ -319,13 +346,22 @@ class Live(unittest.TestCase):
             return
         require(bool(os.environ.get('RUSTPILOT_DESKTOP_TOUCH_RELEASE')),
                 'Configure the reviewed 2.4.6 release directory, not the retired Stage 1 TCP runner')
-        self.mcp = Stdio(self.path, self)
+        command = None
+        if self.meter.label == 'T10':
+            command = [sys.executable, str(ROOT / 'tests/stage2_gate_driver.py')]
+        self.mcp = Stdio(self.path, self.meter, command=command)
         self.addCleanup(self.cleanup_session)
         self.mcp.initialize()
+        if self.meter.label == 'T9':
+            self.clipboard()
+            self.setup_done = time.perf_counter()
 
     def cleanup_session(self):
         try:
-            self.mcp.close()
+            self.mcp.close(graceful=True)
+            if self.meter.label == 'T10':
+                self.mcp.expect_marks('closed')
+                require(self.mcp.marks.empty(), 'Unexpected trailing transport events')
         finally:
             if hasattr(self, 'clear_clipboard'):
                 self.final_clipboard_cleanup()
@@ -407,11 +443,10 @@ class Live(unittest.TestCase):
         else:
             raise AuditFailure('Discovery pagination did not finish')
         require(len(names) == 14 and set(names) == TOOL_CONTRACT.keys(), 'Discovery manifest is not the exact 14 allowed tools')
-        require(self.received < 32000, 'Initialization plus discovery exceeded the 32000-byte limit')
-        print(f'T8 byte reduction vs Stage 1 (210883 B): {1 - self.received / 210883:.2%}', flush=True)
+        require(self.meter.received < 32000, 'Initialization plus discovery exceeded the 32000-byte limit')
+        print(f'T8 byte reduction vs Stage 1 (210883 B): {1 - self.meter.received / 210883:.2%}', flush=True)
 
     def test_T09_capture_file_copy_delete(self):
-        self.clipboard()
         name = 'TEST_CANARY'
         result = self.capture(name, CANARY)
         require(result.get('length') == 36 and result.get('last4') == 'CRET', 'Capture returned incorrect canary metadata')
@@ -591,7 +626,7 @@ class Live(unittest.TestCase):
     def assert_exhausted_timer_shutdown(self, *, preserve_replacement):
         self.assert_clipboard_empty()
         with tempfile.TemporaryDirectory(prefix='expiry-', dir=self.directory) as directory:
-            client = Stdio(Path(directory) / 'state.json', self)
+            client = Stdio(Path(directory) / 'state.json', self.meter)
             try:
                 client.initialize()
                 name = 'TEST_EXHAUSTED_TIMER'
@@ -666,8 +701,14 @@ class Live(unittest.TestCase):
     def test_T10_blind_gate(self):
         self.clipboard()
         with scratch() as (hwnd, _, title), scratch_console() as (pane, _):
+            allowed, steps = exercise_gate(self.mcp, hwnd, clear_clipboard=True)
+            assert_batch(allowed, steps, hwnd, title)
+            assert_observation(allowed['results'][0], hwnd, title)
+            self.assert_clipboard_empty()
             initial = self.dispatch_count(active=False)
+            require(initial == 2, 'Exit replayed a racing request')
             frame = self.mcp.request(*tool('desktop_observe', hwnd=str(hwnd), mode='image'))
+            self.mcp.expect_marks('write-capture', 'matched')
             assert_scoped_png(frame, hwnd, title)
             calibrated = self.dispatch_count(active=False)
             require(calibrated == initial + 1, 'Transport count did not increment once for the allowed scoped PNG')
@@ -675,7 +716,7 @@ class Live(unittest.TestCase):
             self.call('blind_mode_enter', reason=REASON)
             require(self.dispatch_count(active=True) == calibrated, 'Blind entry dispatched upstream')
             with tempfile.TemporaryDirectory(prefix='second-', dir=self.directory) as second:
-                assert_second_process_rejected(Path(second) / 'state.json', self)
+                assert_second_process_rejected(Path(second) / 'state.json', self.meter)
             require(not Path(second).exists(), 'Rejected second aggregator temporary directory remained')
             require(self.dispatch_count(active=True) == calibrated, 'Second startup changed the first aggregator state')
             scoped_image = {'hwnd': str(hwnd), 'detail': 'image', 'mode': 'background', 'confirmImage': True}
@@ -685,6 +726,8 @@ class Live(unittest.TestCase):
                 ('image observe', tool('desktop_observe', hwnd=str(hwnd), mode='image')),
                 ('OCR observe', tool('desktop_observe', hwnd=str(hwnd), mode='ocr')),
                 ('text on image-capable route', tool('desktop_observe', hwnd=str(hwnd), mode='text')),
+                ('window listing', tool('desktop_windows')),
+                ('window action', tool('desktop_action', action='window', params={'action': 'list'})),
                 ('unknown direct route', tool('stage2_unknown')),
                 ('unprefixed screenshot alias', tool('screenshot', **scoped_image)),
                 ('batch screenshot', tool('desktop_batch', steps=[image_step])),
@@ -728,26 +771,7 @@ class Live(unittest.TestCase):
             assert_observation(self.call('desktop_observe', hwnd=str(hwnd), mode='text'), hwnd, title)
             require(self.dispatch_count(active=False) == calibrated + 1, 'Allowed observation did not dispatch exactly once')
 
-            # Race a valid, scoped batch against a transition. The batch may finish
-            # first or be denied, but cannot complete successfully after blind entry.
-            valid = [{'tool': 'sleep', 'params': {'ms': 250}}, *steps_for(hwnd)]
-            batch_id, = self.mcp.send_many([tool('desktop_batch', steps=valid)])
-            time.sleep(.025)
-            enter_id, = self.mcp.send_many([tool('blind_mode_enter', reason=REASON)])
-            replies = self.mcp.receive((batch_id, enter_id))
-            batch, batch_order = replies[batch_id]
-            entered, enter_order = replies[enter_id]
-            require(payload(entered).get('active') is True, 'Racing enter did not activate the lock')
-            if any(isinstance(node, str) and 'BLIND_MODE_ACTIVE' in node for node in walk(batch)):
-                assert_denied(batch, 'racing batch')
-                require(self.dispatch_count(active=True) == calibrated + 1, 'Denied racing batch reached the upstream')
-            else:
-                require(batch_order < enter_order, 'A scoped screenshot batch completed after blind entry')
-                assert_batch(payload(batch), valid, hwnd, title)
-                require(self.dispatch_count(active=True) == calibrated + 3,
-                        'Allowed racing batch did not dispatch one focus plus one native read')
-            self.call('blind_mode_exit', clear_clipboard=True)
-            self.assert_clipboard_empty()
+            self.mcp.expect_marks('write-native', 'matched')
 
     def terminal_redaction(self, name, secret):
         value = self.export(name, 'RP_S2', secret)
@@ -842,16 +866,13 @@ class Live(unittest.TestCase):
 
     def test_T13_proxy_observe_batch(self):
         with scratch() as (hwnd, _, title):
-            for label in ('observe', 'batch'):
-                start, size, chars = time.perf_counter(), self.received, self.chars
-                if label == 'observe':
-                    assert_observation(self.call('desktop_observe', hwnd=str(hwnd), mode='text'), hwnd, title)
-                else:
-                    steps = steps_for(hwnd)
-                    assert_batch(self.call('desktop_batch', steps=steps), steps, hwnd, title)
-                require(self.received > size, 'Scoped live request received no wire bytes')
-                print(f'T13 {label}: {(time.perf_counter() - start) * 1000:.2f} ms, '
-                      f'{self.received - size} received B, ~{math.ceil((self.chars - chars) / 4)} tokens', flush=True)
+            steps = steps_for(hwnd)
+            for steady in (False, True):
+                self.meter.steady = steady
+                # Warm and validate both private sessions before reporting the
+                # second pair. Only write-to-response timestamps are timed.
+                assert_observation(self.call('desktop_observe', hwnd=str(hwnd), mode='text'), hwnd, title)
+                assert_batch(self.call('desktop_batch', steps=steps), steps, hwnd, title)
 
     def test_T14_regression_and_cleanup(self):
         require(type(self).passed == {'T8', 'T9', 'T10', 'T11', 'T12', 'T13'},
@@ -893,7 +914,7 @@ class Live(unittest.TestCase):
         result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, timeout=timeout,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
         for stream in (result.stdout, result.stderr):
-            self.count(stream)  # Local process output, not MCP traffic, for T14.
+            self.meter.count(stream)  # Local process output, not MCP traffic, for T14.
             require(not any(value in stream for value in SECRET_BYTES), 'Plaintext canary in regression output')
         return result.returncode
 

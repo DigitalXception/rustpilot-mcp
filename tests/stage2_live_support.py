@@ -1,5 +1,6 @@
 """Private stdio MCP and HWND-scoped helpers for the live Stage 2 gate."""
 
+import base64
 import ctypes
 from ctypes import wintypes
 from contextlib import contextmanager
@@ -101,20 +102,58 @@ def child_env(data_path):
     return env
 
 
+class WireMeter:
+    """Only numbers and harness-selected operation labels, never response content."""
+
+    def __init__(self, label):
+        self.label = label
+        self.received = self.text_chars = self.responses = 0
+        self.steady = False
+
+    def count(self, raw, encoded=0):
+        if len(raw) > 8000 and self.label != 'T14':
+            print(f'FLAG: MCP response exceeds 8000 bytes: {len(raw)} B', flush=True)
+        self.received += len(raw)
+        chars = len(raw.decode('utf-8', errors='replace')) - encoded
+        self.text_chars += chars
+        return (chars + 3) // 4
+
+    def response(self, line, frame, operation, elapsed):
+        encoded = png = 0
+        for block in frame.get('result', {}).get('content', []):
+            if block.get('type') == 'image':
+                data = block['data']
+                require(block.get('mimeType') == 'image/png' and data.encode('ascii') in line,
+                        'Expected unescaped inline PNG data')
+                encoded += len(data)
+                png += len(base64.b64decode(data, validate=True))
+        estimate = self.count(line, encoded)
+        self.responses += 1
+        if self.label == 'T10':
+            print(f'T10 response={self.responses} id={frame["id"]} wire_B={len(line)} '
+                  f'non_image_B={len(line) - encoded} est_text_tokens={estimate} '
+                  f'base64_B={encoded} raw_png_B={png} base64_overhead_B={encoded - png}', flush=True)
+        elif operation and (self.label == 'T9' or self.label == 'T13' and self.steady):
+            print(f'{self.label} {operation} wire_ms={elapsed * 1000:.2f} '
+                  f'wire_B={len(line)} est_text_tokens={estimate}', flush=True)
+
+
 class Stdio:
     """One real FastMCP process, varied in-flight IDs, no subprocess stream logging."""
 
-    def __init__(self, data_path, meter):
+    def __init__(self, data_path, meter, *, command=None, env=None):
         self.requests = self.order = 0
+        self.inflight = {}
+        self.marks = Queue()
         self.meter = meter
         self.replies = Queue()
         self.leaked = Event()
         self.private_path_bytes = ()
         self.cleanup_exhausted = Event()
         self.closed = False
-        self.proc = subprocess.Popen([sys.executable, '-m', 'rustpilot_mcp.server'], cwd=ROOT,
+        self.proc = subprocess.Popen(command or [sys.executable, '-m', 'rustpilot_mcp.server'], cwd=ROOT,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env=child_env(data_path),
+                                     stderr=subprocess.PIPE, env=env or child_env(data_path),
                                      creationflags=subprocess.CREATE_NO_WINDOW)
         self.threads = [Thread(target=self._read, args=(pipe, wire), daemon=True)
                         for pipe, wire in ((self.proc.stdout, True), (self.proc.stderr, False))]
@@ -124,13 +163,14 @@ class Stdio:
     def _read(self, pipe, wire):
         try:
             for raw in pipe:
-                if wire:
-                    self.meter.count(raw)
+                arrived = time.perf_counter()
                 if (any(value in raw for value in SECRET_BYTES)
                         or any(value in raw.lower() for value in self.private_path_bytes)):
                     self.leaked.set()
                 if wire:
-                    self.replies.put(raw if not self.leaked.is_set() else None)
+                    self.replies.put((raw, arrived) if not self.leaked.is_set() else None)
+                elif raw.startswith(b'GATE:'):
+                    self.marks.put(raw.rstrip(b'\r\n'))
                 elif raw.rstrip(b'\r\n') == b'Rustpilot clipboard cleanup incomplete':
                     self.cleanup_exhausted.set()  # Keep only the fixed, allowlisted verdict.
         except OSError:
@@ -140,6 +180,14 @@ class Stdio:
             if wire:
                 self.replies.put(None)
 
+    def expect_marks(self, *events):
+        for event in events:
+            try:
+                observed = self.marks.get(timeout=20)
+            except Empty:
+                raise AuditFailure('Missing gate witness: ' + event) from None
+            require(observed == b'GATE:' + event.encode(), 'Gate event out of order: expected ' + event)
+
     def watch_private_path(self, path):
         # The path is allowed only in the request. Guard its native and JSON
         # spellings on both received streams without logging it.
@@ -148,16 +196,21 @@ class Stdio:
                                          for codec in ('utf-8', 'utf-16-le', 'utf-16-be'))
 
     def send_many(self, calls):
-        ids, lines = [], []
+        ids, lines, operations = [], [], {}
         for method, params in calls:
             frame = {'jsonrpc': '2.0', 'method': method, 'params': params}
             if not method.startswith('notifications/'):
                 self.requests += 1
                 ids.append(self.requests)
                 frame['id'] = self.requests
+                # The labels come from this harness, never the returned JSON.
+                operations[self.requests] = params['name'] if method == 'tools/call' else None
             lines.append(json.dumps(frame, separators=(',', ':')).encode() + b'\n')
-        self.proc.stdin.write(b''.join(lines))
+        data = b''.join(lines)
+        started = time.perf_counter()
+        self.proc.stdin.write(data)
         self.proc.stdin.flush()
+        self.inflight.update({i: (name, started) for i, name in operations.items()})
         return ids
 
     def receive(self, ids):
@@ -165,21 +218,25 @@ class Stdio:
         deadline = time.monotonic() + 55
         while pending:
             try:
-                line = self.replies.get(timeout=max(0, deadline - time.monotonic()))
+                received = self.replies.get(timeout=max(0, deadline - time.monotonic()))
             except Empty:
                 raise AuditFailure('Timed out waiting for the aggregator') from None
             require(not self.leaked.is_set(), 'Protected fixture data appeared on a subprocess stream')
-            require(line is not None, 'Aggregator closed stdout before replying')
+            require(received is not None, 'Aggregator closed stdout before replying')
+            line, arrived = received
             frame = strict_json(line)
             require(isinstance(frame, dict) and frame.get('jsonrpc') == '2.0', 'Invalid MCP frame')
             require(not any(secret in node for node in walk(frame) if isinstance(node, str)
                             for secret in WIRE_CANARIES), 'Plaintext secret appeared in decoded MCP content')
             if 'id' not in frame:
                 require('method' in frame, 'Invalid unsolicited MCP frame')
+                self.meter.count(line)
                 continue
             ident = frame['id']
             require(type(ident) is int and ident in pending and ('result' in frame) != ('error' in frame),
                     'Invalid or unexpected MCP response ID')
+            operation, started = self.inflight.pop(ident)
+            self.meter.response(line, frame, operation, arrived - started)
             self.order += 1
             replies[ident] = (frame, self.order)
             pending.remove(ident)
@@ -219,6 +276,8 @@ class Stdio:
             require(not self.leaked.is_set(), 'Protected fixture data appeared on a subprocess stream')
             if graceful:
                 require(not forced and status == 0, 'Aggregator did not exit cleanly on stdio EOF')
+                require(not self.inflight and self.replies.qsize() == 1 and self.replies.get_nowait() is None,
+                        'Pending request or duplicate MCP reply after EOF')
         finally:
             self.proc.stdout.close()
             self.proc.stderr.close()
