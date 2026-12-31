@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | 0 | Scaffolded | [Stage 0 report](STAGE_0_REPORT.md); pass the staged secret scan before publishing. |
 | 1 | PASS · reviewer SHIP | [Stage 1 report](STAGE_1_REPORT.md): owned loopback 2.4.6, T1–T7 live 7/7 in 7.737 s, zero skips. T5 `PASS_RUST_UIA` on PID-bound disposable Helium, no CDP. |
-| 2 | PASS (Ready for Stage 3) | [Accepted local gate](STAGE_2_REPORT.md#accepted-local-gate-evidence); independent reviewer SHIP. |
+| 2 | Historical local PASS; current live verification pending | [Historical accepted local gate](STAGE_2_REPORT.md#accepted-local-gate-evidence); not evidence for the current candidate. |
 | 3 | Ready · not started | Prove the deployed tunnel cannot bypass the verified local boundary. |
 | 4 | Not started | Require a verified Stage 3 launch and tunnel before the dummy-secret voice test. |
 
@@ -12,10 +12,11 @@
 
 - `.venv/Scripts/python.exe -u -B -m unittest discover -s tests -p test_safe_push.py -v` — 14 passed in 35.477 s. `.venv/Scripts/python.exe -u -B -m unittest discover -s tests -q` with live flags unset — 71 passed, 15 expected skips, zero failures (86 total, 70.363 s). Receipts: `%TEMP%/rp-commander-review-v3-recovery-guards.json` and `%TEMP%/rp-commander-review-v3-recovery-offline.json`.
 - The active, nonredirected `.git/hooks/pre-push` matched the prior repo-managed shim before refresh; `sh -n scripts/pre-push` passed and installed bytes match the repo shim. Receipt: `%TEMP%/rp-commander-review-v3-recovery-hook.json`. Fresh strategist launch `0f5ae08f-03d9-4211-9ef5-007325a17ae3` verified `openai/gpt-6.3-astra` at medium effort. Independent reviewer verdict: **SHIP for setup only**; no publication or provisioning attempted.
-- Historical publication **HOLD**: trusted-base receipt `%TEMP%/rp-commander-review-v2-base.json` records `15c52d78ecd6bee5832cc38712ff358cedd7a24b`. Prior redacted receipts `%TEMP%/rp-step1-history-hylznzxy.jsonl`, `%TEMP%/rp-step1-classify-9ap1qagd.jsonl`, and `%TEMP%/rp-step1-profile-2ffzd8e4.jsonl` record an unresolved `literal_profile_path` finding. No new history inspection, pass, or waiver.
+- Historical publication **HOLD** reconciliation: the redacted finding in `%TEMP%/rp-step1-profile-2ffzd8e4.jsonl` refers to `e5f792d4f315143ec272e1f7854840f183c0015f`, unavailable and outside the original outgoing range reviewed here. `docs/STAGE_0_REPORT.md:61` was inherited in trusted base `15c52d78ecd6bee5832cc38712ff358cedd7a24b` and removed by `a4150ab6ab04`. The carried receipts record 10/10 outgoing snapshots with scanner exit 0 and 9/9 historical focused tests passed. The authoritative latest check recorded zero username additions and two non-root synthetic fixture prefix additions; the older reported username hit was not reproducible. These are scoped historical receipts, not a policy waiver or publication authorization. Fresh independent exact-range SHIP and explicit exact-pair publication consent remain required.
+- Option A: live desktop route and live T14 are `PENDING (not proven live; deferred to authorized live verification window)`. Historical live PASS does not prove the current candidate; no stage advancement.
 - Next: retain the setup-only review record with `%TEMP%/rp-commander-review-v3.patch` and its receipts. Do not publish or advance Stage 3. Stage 3 requires separate consent and live acceptance evidence.
 
-### Stage 2 PASS (Ready for Stage 3)
+### Historical Stage 2 local PASS (not candidate-bound)
 
 - `env -u RUSTPILOT_STAGE1_LIVE -u RUSTPILOT_STAGE2_LIVE -u RUSTPILOT_BOUNDARY_REAL -u RUSTPILOT_VAULT_PATH .venv/Scripts/python.exe -u -B -m unittest discover -s tests -v` — 57 passed, 15 expected skips, 0 failures/errors (34.421 s). `.venv/Scripts/python.exe -u -B -m unittest discover -s tests -p test_stage2_owned_job.py -v` — exit 0, both cleanup subtests, 0.304 s; independently verified.
 - `.venv/Scripts/python.exe -u -B tests/stage2_live_gate.py --live` — exit 0 in 73.266 s wall, all live phases and nested Stage 1 passed without skips. Receipt: `%TEMP%/rp-stage2-receipt-u2nawtyh/timings.jsonl`. Correlated fresh Rust UIA response over aggregator stdio and exclusive T14 loopback samples verified.
