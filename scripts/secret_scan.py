@@ -28,9 +28,32 @@ REGULAR_MODES = {b"100644", b"100755"}
 REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
 
 
-def git(*args, cwd=None):
+def trusted_git():
+    if sys.platform == "win32":
+        import ctypes
+
+        # CSIDL_PROGRAM_FILES from the OS, not the caller's environment or PATH.
+        buffer = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 0x26, None, 0, buffer) != 0:
+            raise ValueError("could not locate Windows Program Files")
+        executable = Path(buffer.value) / "Git" / "cmd" / "git.exe"
+    else:
+        executable = Path("/usr/bin/git")
+    if not executable.is_absolute():
+        raise ValueError("Git executable must be absolute")
+    for path in (*reversed(executable.parents), executable):
+        info = path.lstat()
+        predicate = stat.S_ISREG if path == executable else stat.S_ISDIR
+        if not predicate(info.st_mode) or getattr(info, "st_file_attributes", 0) & REPARSE:
+            raise ValueError("unsafe Git installation path")
+        if sys.platform != "win32" and (info.st_uid != 0 or info.st_mode & 0o022):
+            raise ValueError("Git installation is not root-controlled")
+    return executable
+
+
+def git(executable, *args, cwd=None):
     return subprocess.run(
-        ["git", "--no-replace-objects", *args], cwd=cwd, check=True,
+        [str(executable), "--no-replace-objects", *args], cwd=cwd, check=True,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     ).stdout
 
@@ -88,13 +111,14 @@ def working_path(root, relative):
 
 
 def scan():
-    root = Path(git("rev-parse", "--show-toplevel").decode("utf-8").rstrip("\r\n"))
-    entries = git("ls-files", "--stage", "-z", cwd=root).split(b"\0")[:-1]
+    executable = trusted_git()
+    root = Path(git(executable, "rev-parse", "--show-toplevel").decode("utf-8").rstrip("\r\n"))
+    entries = git(executable, "ls-files", "--stage", "-z", cwd=root).split(b"\0")[:-1]
     if not entries:
         raise ValueError("Git index has no files; stage the intended commit first")
     failures = 0
     with subprocess.Popen(
-        ["git", "--no-replace-objects", "cat-file", "--batch"], cwd=root,
+        [str(executable), "--no-replace-objects", "cat-file", "--batch"], cwd=root,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     ) as blobs:
         for entry in entries:

@@ -8,6 +8,13 @@
 | 3 | Ready · not started | Prove the deployed tunnel cannot bypass the verified local boundary. |
 | 4 | Not started | Require a verified Stage 3 launch and tunnel before the dummy-secret voice test. |
 
+### Provisioning setup — independent setup-only SHIP; Stage 3 not started
+
+- `.venv/Scripts/python.exe -u -B -m unittest discover -s tests -p test_safe_push.py -v` — 14 passed in 35.477 s. `.venv/Scripts/python.exe -u -B -m unittest discover -s tests -q` with live flags unset — 71 passed, 15 expected skips, zero failures (86 total, 70.363 s). Receipts: `%TEMP%/rp-commander-review-v3-recovery-guards.json` and `%TEMP%/rp-commander-review-v3-recovery-offline.json`.
+- The active, nonredirected `.git/hooks/pre-push` matched the prior repo-managed shim before refresh; `sh -n scripts/pre-push` passed and installed bytes match the repo shim. Receipt: `%TEMP%/rp-commander-review-v3-recovery-hook.json`. Fresh strategist launch `0f5ae08f-03d9-4211-9ef5-007325a17ae3` verified `openai/gpt-6.3-astra` at medium effort. Independent reviewer verdict: **SHIP for setup only**; no publication or provisioning attempted.
+- Historical publication **HOLD**: trusted-base receipt `%TEMP%/rp-commander-review-v2-base.json` records `15c52d78ecd6bee5832cc38712ff358cedd7a24b`. Prior redacted receipts `%TEMP%/rp-step1-history-hylznzxy.jsonl`, `%TEMP%/rp-step1-classify-9ap1qagd.jsonl`, and `%TEMP%/rp-step1-profile-2ffzd8e4.jsonl` record an unresolved `literal_profile_path` finding. No new history inspection, pass, or waiver.
+- Next: retain the setup-only review record with `%TEMP%/rp-commander-review-v3.patch` and its receipts. Do not publish or advance Stage 3. Stage 3 requires separate consent and live acceptance evidence.
+
 ### Stage 2 PASS (Ready for Stage 3)
 
 - `env -u RUSTPILOT_STAGE1_LIVE -u RUSTPILOT_STAGE2_LIVE -u RUSTPILOT_BOUNDARY_REAL -u RUSTPILOT_VAULT_PATH .venv/Scripts/python.exe -u -B -m unittest discover -s tests -v` — 57 passed, 15 expected skips, 0 failures/errors (34.421 s). `.venv/Scripts/python.exe -u -B -m unittest discover -s tests -p test_stage2_owned_job.py -v` — exit 0, both cleanup subtests, 0.304 s; independently verified.

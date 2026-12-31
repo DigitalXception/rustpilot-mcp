@@ -1,0 +1,17 @@
+#!/bin/sh
+# Git runs this from the worktree root. Refuse a changed advertisement before upload.
+set -eu
+refuse() { echo 'pre-push: unapproved ref update or secret scan failure.' >&2; exit 1; }
+[ "$#" -eq 2 ] && [ "$1" = https://github.com/DigitalXception/rustpilot-mcp.git ] || refuse
+case "$2" in
+    https://github.com/DigitalXception/rustpilot-mcp|https://github.com/DigitalXception/rustpilot-mcp.git) ;;
+    *) refuse ;;
+esac
+[ -n "${RP_PUBLISH_HEAD:-}" ] && [ -n "${RP_PUBLISH_BASE:-}" ] || refuse
+IFS=' ' read -r local_ref local_oid remote_ref remote_oid extra || refuse
+[ "$local_ref" = "$RP_PUBLISH_HEAD" ] && [ "$local_oid" = "$RP_PUBLISH_HEAD" ] &&
+    [ "$remote_ref" = refs/heads/main ] && [ "$remote_oid" = "$RP_PUBLISH_BASE" ] &&
+    [ -z "$extra" ] || refuse
+if IFS= read -r extra || [ -n "$extra" ]; then refuse; fi
+# The scanner resolves absolute Git from the OS installation, not cwd or PATH.
+.venv/Scripts/python.exe -I -S -u -B scripts/secret_scan.py >/dev/null 2>&1 || refuse

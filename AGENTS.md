@@ -1,16 +1,18 @@
 # rustpilot-mcp
 
-A unified Windows accessibility MCP aggregator for `@harusame64/desktop-touch-mcp`, Windows DPAPI `blind_vault`, and a hard server-side `blind_mode` screenshot blocker behind OpenAI Secure MCP Tunnel. Follow [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and do not advance a stage until the current acceptance checks pass.
+Follow `docs/ARCHITECTURE.md`. Start each stage with `/new`; read/update `docs/STAGE_STATUS.md` with gate, exact commands, compact results and next action. Advance only after acceptance.
 
-## Token discipline and stage gates
+- Acceptance requires independent verification of redacted request, route and result evidence from a live MCP call through the actual transport and backend. A reported PASS, mocks or tests alone do not count.
+- Verify external GitHub flags/APIs against primary sources before coding. Launch core security/systems workers with `openai/gpt-6.2-sol`.
+- On the third identical consecutive failure, stop the stage and write local `docs/BLOCKER_STAGE_N.md`: exact command, full sanitized error and relevant OS/tool versions. Never retry just to hit the limit.
+- Flag each tool response over 8,000 bytes. Keep schemas minimal; don't duplicate data in text and `structuredContent`.
 
-- Start a fresh `/new` session per stage. Read and update `docs/STAGE_STATUS.md` with the current gate, compact command/results evidence, and next action.
-- Delegate multi-file reconnaissance to `scout`; request only paths and line numbers. Verify external GitHub flags and APIs before coding. Use one bounded task per worker and avoid duplicate exploration. Use `openai/gpt-6.1-terra` for boilerplate/tests, and explicitly select `openai/gpt-6.2-sol` for core security/systems work.
-- Use `pi_messenger({ action: "work", autonomous: true })` for independent multi-task waves. Stop the wave when a worker reports a blocker. Require review against the stage gate. Use pi-boomerang (`/boomerang`) to collapse bounded subtasks to handoffs. Do not paste raw logs; keep summaries to outcome, changed paths, checks, and blockers.
-- On the third identical consecutive failure, write `docs/BLOCKER_STAGE_N.md` and stop the stage immediately. Include the exact command, full sanitized error, and relevant OS/tool versions; redact secrets and keep the file local. Do not retry an unchanged failure just to reach the limit.
+## Publishing
 
-## Public-repository security
+- Ordinary workers never push or publish. Only a separately designated repo-local `publisher` may publish, after a fresh independent reviewer has issued `SHIP` for the exact outgoing commits and the user explicitly authorizes publishing that revision. No standing approval. Use only `scripts/safe_push.ps1`; no direct push, force, bypass, or broader ref. Stop on any mismatch or failure.
 
-- Never commit `.env`, `.env.local`, `*.enc`, `*.key`, any filename matching `*vault*`, tunnel IDs, tokens, or personal credentials. Run `python scripts/secret_scan.py` after staging and before committing or pushing. Do not force-add ignored files.
-- Never read, copy, print, or commit files from `%APPDATA%\tunnel-client\` or the protected `skydive-sdk` directory, the protected encrypted key file, API keys, or tokens. Do not import real secrets into tools, screenshots, prompts, logs, or tests. Use dummy-only fixtures.
-- Keep accessibility transport on loopback. Route all downstream tool calls through the aggregator. Never bypass `blind_mode`, elevation consent, or the documented tunnel trust boundary.
+## Security
+
+- Never read, copy, print or commit files from `%APPDATA%\tunnel-client\` or the protected `skydive-sdk` directory, the protected encrypted key file, API keys or tokens. Keep real secrets out of tools, screenshots, prompts, logs and tests; use dummy fixtures only.
+- Never commit `.env`, `.env.local`, `*.enc`, `*.key`, `*vault*` files, tunnel IDs, tokens or personal credentials. Don't force-add ignored files. Run `python scripts/secret_scan.py` after staging and before committing or pushing.
+- Keep accessibility transport on loopback and route all downstream calls through the aggregator. Never bypass server-side `blind_mode` screenshot blocking, elevation consent or the documented tunnel trust boundary.
