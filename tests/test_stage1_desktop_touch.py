@@ -197,8 +197,20 @@ class Live(unittest.TestCase):
                                          sendOptions={'preferClipboard': False, 'method': 'background'},
                                          readOptions={'source': 'uia'}, until={'mode': 'pattern', 'pattern': 'RC=0'})
             result = json.loads(text(parts))
-            self.assertTrue(result['ok'] and result['hwnd'] == str(hwnd) and result['outputIntegrity'] == 'ok',
-                            'Terminal read not intact and scoped to the disposable conhost')
+            ok = result.get('ok')
+            actual = result.get('hwnd')
+            integrity = result.get('outputIntegrity')
+            # Report only a boolean, bounded decimal HWND and fixed labels;
+            # never print the terminal reply or arbitrary upstream strings.
+            safe_actual = actual if (type(actual) is str and 1 <= len(actual) <= 20
+                                     and actual.isascii() and actual.isdecimal()) else '<missing/invalid>'
+            safe_integrity = 'ok' if integrity == 'ok' else ('missing' if integrity is None else 'not-ok')
+            receipt = (f'ok={ok if type(ok) is bool else "missing/invalid"} '
+                       f'expected_hwnd={hwnd} actual_hwnd={safe_actual} outputIntegrity={safe_integrity}')
+            if getattr(self, 'report_terminal_tuple', False):
+                print(f'T3 {receipt}', flush=True)
+            self.assertTrue(ok is True and actual == str(hwnd) and integrity == 'ok',
+                            f'Terminal read not intact and scoped to the disposable conhost: {receipt}')
             self.assertEqual(result['completion']['reason'], 'pattern_matched')
             # Pattern mode returns the terminal buffer (echo and next prompt too).
             # The shell prints a start marker and the real child process status;

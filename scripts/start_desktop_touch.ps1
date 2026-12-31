@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Start', 'Stop', 'Verify', 'Worker')][string]$Action = 'Start',
-    [switch]$Stage1LabOnly
+    [switch]$Stage1LabOnly,
+    [switch]$Exclusive
 )
 
 # Emergency/legacy cleanup needs no opt-in. A raw server is never a Stage 2
@@ -304,7 +305,9 @@ try {
 
     $signal = Open-Signal $stopName
     if ($null -ne $signal) { $signal.Dispose() }
-    if ($null -eq $signal -and -not [Rustpilot.DesktopTouchJob]::Exists($jobName)) {
+    $existing = $null -ne $signal -or [Rustpilot.DesktopTouchJob]::Exists($jobName)
+    if ($Exclusive -and $existing) { throw 'An existing worker cannot be adopted by the exclusive test.' }
+    if (-not $existing) {
         if (@(Get-Listener).Count -ne 0) { throw "TCP port $port is already occupied; no process was stopped." }
         if (-not (Test-Path -LiteralPath $probe -PathType Leaf)) { throw "MCP probe not found: $probe" }
         $nodePath = Find-Application 'node.exe'
@@ -314,6 +317,7 @@ try {
             throw 'Node.js 22 or newer is required.'
         }
         if (-not (Test-PinnedPackage)) {
+            if ($Exclusive) { throw 'The exclusive lab requires the already installed pinned package.' }
             $npmPath = Find-Application 'npm.cmd'
             Push-Location -LiteralPath $root
             try {
@@ -325,10 +329,22 @@ try {
         [void](New-Item -ItemType Directory -Force -Path $state)
         $workerArgs = '-NoProfile -NonInteractive -File "{0}" -Action Worker -Stage1LabOnly' -f $PSCommandPath
         $windowsPowerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-        $worker = Start-Process -FilePath $windowsPowerShell -ArgumentList $workerArgs `
-            -WorkingDirectory $root -WindowStyle Hidden -PassThru `
-            -RedirectStandardOutput (Join-Path $state 'startup.stdout.log') `
-            -RedirectStandardError (Join-Path $state 'startup.stderr.log')
+        # Keep the worker in its own hidden console. On Windows PowerShell 5.1,
+        # -RedirectStandard* also passes the caller's pipe writers to the worker,
+        # so T14's captured Start command cannot reach EOF until after Stop.
+        if ($Exclusive) {
+            # Direct CreateProcess inherits the caller's Job; do not use shell brokering.
+            $info = New-Object Diagnostics.ProcessStartInfo
+            $info.FileName = $windowsPowerShell
+            $info.Arguments = $workerArgs
+            $info.WorkingDirectory = $root
+            $info.UseShellExecute = $false
+            $info.CreateNoWindow = $true
+            $worker = [Diagnostics.Process]::Start($info)
+        } else {
+            $worker = Start-Process -FilePath $windowsPowerShell -ArgumentList $workerArgs `
+                -WorkingDirectory $root -WindowStyle Hidden -PassThru
+        }
     }
 
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -355,18 +371,21 @@ try {
             } finally { $ready.Dispose() }
         }
         if ($null -ne $worker -and $worker.HasExited) {
-            throw "Desktop-touch startup failed (worker exit $($worker.ExitCode)). See $state\startup.stderr.log."
+            throw "Desktop-touch startup failed (worker exit $($worker.ExitCode))."
         }
         if ($null -eq $worker -and -not [Rustpilot.DesktopTouchJob]::Exists($jobName)) {
             $signal = Open-Signal $stopName
-            if ($null -eq $signal) { throw "The desktop-touch worker exited. See $state\startup.stderr.log." }
+            if ($null -eq $signal) { throw 'The desktop-touch worker exited.' }
             $signal.Dispose()
         }
         Start-Sleep -Milliseconds 250
     }
-    throw "Timed out waiting for verified desktop-touch readiness. See $state\startup.stderr.log."
+    throw 'Timed out waiting for verified desktop-touch readiness.'
 } catch {
-    if ($Action -eq 'Start' -and $locked) { [void](Request-Stop) }
+    # Exclusive callers own the process tree via a Job and never signal by name.
+    if ($Action -eq 'Start' -and $locked -and -not $Exclusive) {
+        [void](Request-Stop)
+    }
     throw
 } finally {
     if ($null -ne $worker) { $worker.Dispose() }

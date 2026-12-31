@@ -10,6 +10,14 @@
 4. Install the pinned launcher into `node_modules` (`npm ci --ignore-scripts --no-audit --no-fund`). Separately provision the **complete** `@harusame64/desktop-touch-mcp` **2.4.6** release from an approved setup host. Verify provenance and hashes against the reviewed inventory. Preserve dependencies and layout under `tmp/desktop-touch/releases/v2.4.6/` in the lab checkout. Check package identity/version, `dist/index.js`, `dist/engine/{native-engine,win32,screenshot-cache}.js`, `dist/tools/screenshot-response.js` and root `desktop-touch-engine.win32-x64-msvc.node`. The [emitter check](../tests/test_stage2_payload.py) and [Helium helper](../tests/helium_check.py) use that fixed layout. No shims or native fallbacks.
 5. Install reviewed Helium at `%LOCALAPPDATA%\imput\Helium\Application\chrome.exe` (product `Helium`, company `The Helium Authors`). Leave it closed. The helper launches a disposable `about:blank` profile and checks the exact PID via Rust UIA. No CDP or existing browser; this native check is not MCP wire evidence.
 
+## Owner desktop exception — 2026-12-30 blocker follow-up
+
+The default remains an exclusive disposable lab. For the explicitly authorized owner-desktop run only, preserve existing Helium windows and tabs; the test may launch and clean up only its disposable profile. Keep the desktop unlocked and hands off, with no sensitive content visible, no other input or clipboard use, no tunnel, and no elevation changes. The clipboard is replaced and left empty; do not save or restore its prior contents. Do not proceed if these conditions, authorization or safe cleanup cannot be verified.
+
+Use the isolated repository venv and `python -u -B` (never `-S`), with a unique temporary `RUSTPILOT_VAULT_PATH` outside the repository. First verify the complete offline suite, including dummy fixture write/delete. Run `.venv/Scripts/python.exe -u -B tests/stage2_live_gate.py --live`; the harness enforces a 90 s per-test limit and a 300 s gate budget. On timeout, stop and clean up only owned test processes. Verify both ports free before and after, zero 23847 listeners while Stage 2 is private, and only `127.0.0.1:23847` during T14. Observe new Notepad Application Popup Event 26 records over the whole run, including teardown; zero are allowed. Verify clipboard format count zero and no owned process survives. Run the secret scan with the same venv and flags.
+
+A prior blocker recorded a repeated null-read instruction suffix, not a causal diagnosis. It did not recur in the [accepted run](STAGE_2_REPORT.md#accepted-local-gate-evidence). Do not adjust the clipboard exposure window on the basis of the suffix alone. Stop after any incomplete gate; this exception does not authorize a retry.
+
 ## Isolate Python
 
 From the checkout root, use a fresh venv. Stage a reviewed wheel from this commit plus verified wheels for all resolved [dependencies](../pyproject.toml) in a private external directory, e.g. `C:\Stage2Lab\wheels`.
@@ -48,7 +56,7 @@ if loader.errors or n < 1 or suite.countTestCases() != n:
 r = unittest.TextTestRunner(verbosity=2).run(suite)
 if r.testsRun != n or not r.wasSuccessful() or r.skipped or r.expectedFailures:
     sys.exit('Incomplete or failed gate')
-'@ | & $python - $name $count
+'@ | & $python -u -B - $name $count
     if ($LASTEXITCODE) { throw "Stop: $name" }
 }
 if (Get-NetTCPConnection | Where-Object { $_.LocalPort -in 23847,23848 }) { throw 'Port conflict' }
@@ -75,7 +83,7 @@ Require **zero skips, errors or failures** in each: four inert tests, one real b
 ## Evidence and teardown
 
 - Check raw replies and stderr for leaks in memory **before** reducing results. Redacting a leak afterward does not fix it. Never save or forward frames, screenshots, transcripts, logs or clipboard/file contents. Flag **each** response over 8,000 bytes. Separate stdio line bytes, HTTP body bytes and local output.
-- A fresh non-author must verify live **request → route → result**. Retain only redacted records: commit, runtime versions, sanitized command, time, case and correlation label; method/tool, mode, symbolic target; transport, aggregator, verified child or blocked dispatch; code, size and safe assertions. Omit headers, IDs, paths, canaries, UI text and pixels. Summary alone or missing evidence means HOLD.
+- A fresh non-author must verify live **request → route → result**. Keep one private temporary receipt outside the checkout, at most 6 KB, starting with the short checkout revision (or `unverified`), runtime versions and sanitized command labels. Use the same record format for each phase: `UTC start/end | phase/case + correlation label | request method/tool, mode, symbolic target | actual process roles and transport | verified backend/route or blocked dispatch | result code, byte/token counts and safe assertions | Application Popup Event 26 query window and fresh count | cleanup: owned processes/windows, clipboard format count, listener addresses/counts, fixture removal`. Use process-role labels, not raw IDs. Record unavailable observations as `unverified`, not zero; distinguish the private phase, the T14 loopback route and inert checks. Omit headers, IDs, paths, canaries, UI text and pixels. Summary alone or missing evidence means HOLD.
 - Verify fresh Rust UIA and target identity for direct and batch text, scoped explicit image only, single typed results and unchanged dispatch count for blind denials including indirect/concurrent calls. Check DPAPI, terminal redaction, owned paste, export rollback and clipboard failures. Separate real observations from inert checks.
 - Check for Stage 2 cache files/references before the separate legacy phase; absence after cleanup alone proves nothing. Even on failure verify owned children/listeners and windows gone, clipboard empty, disposable profiles, exports and temporary state removed. Check metadata only. Never inspect or delete unrelated files. If uncertain, isolate the lab and notify its owner. Dispose of the lab including any legacy caches under the approved procedure.
 

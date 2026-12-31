@@ -107,8 +107,10 @@ def run_stage1(suite):
     # Keep the seven cases alive after unittest clears its suite. Only a
     # complete, ordered run may produce the numeric stdout receipt.
     cases = list(suite)
+    from stage2_receipts import TimedResult
+
     with redirect_stdout(sys.stderr):
-        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        result = unittest.TextTestRunner(verbosity=2, resultclass=TimedResult).run(suite)
     if (result.testsRun != 7 or not result.wasSuccessful() or result.skipped or result.expectedFailures
             or any(not case._testMethodName.startswith(f'test_T{i}_') for i, case in enumerate(cases, 1))):
         raise SystemExit(1)
@@ -170,6 +172,11 @@ class WireMeter:
         elif operation and (self.label == 'T9' or self.label == 'T13' and self.steady):
             print(f'{self.label} {operation} wire_ms={elapsed * 1000:.2f} '
                   f'wire_B={len(line)} est_text_tokens={estimate}', flush=True)
+            if self.label == 'T13' and operation in ('desktop_observe', 'desktop_batch'):
+                from stage2_receipts import record
+
+                record('t13_wire', tool=operation, response_id=frame['id'],
+                       wire_ms=round(elapsed * 1000, 2), wire_B=len(line), est_text_tokens=estimate)
 
 
 class Stdio:

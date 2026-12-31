@@ -18,7 +18,11 @@ import time
 from traceback import walk_tb
 import unittest
 import zlib
+from uuid import uuid4
 
+from stage2_owned_job import owned_job
+
+from stage2_receipts import RECEIPT_ENV, event_window, listeners, record
 from stage2_live_support import (
     AuditFailure, CANARY, CAPTURE_FAILURE_SECRET, JSON_SECRET, PASTE, SECRET_BYTES, SECRETS,
     SHORT_TERMINAL, Stdio, WireMeter, assert_no_images, assert_os_clipboard_receipt,
@@ -203,10 +207,15 @@ def assert_observation(result, hwnd, title):
             'Observation lacked the owned scratch HWND or title')
     require(SCRATCH_BUTTON in observed and SCRATCH_LABEL in observed,
             'Observation lacked the live scratch UIA button or label')
-    require(any(item.get('provenance') == {'engine': 'rust-uia', 'fresh': True} for item in objects(result)),
-            'Observation lacked fresh Rust UIA provenance')
+    provenance = next((item['provenance'] for item in objects(result)
+                       if isinstance(item.get('provenance'), dict)
+                       and item['provenance'].keys() == {'engine', 'fresh'}
+                       and item['provenance']['engine'] == 'rust-uia'
+                       and item['provenance']['fresh'] is True), None)
+    require(provenance is not None, 'Observation lacked fresh Rust UIA provenance')
     require(not any(item.get('ok') is False or item.get('ocrFallbackFired')
                     or item.get('uiaError') for item in objects(result)), 'Observation reported a UIA failure')
+    return provenance
 
 
 def assert_batch(result, steps, hwnd, title):
@@ -346,15 +355,26 @@ class Live(unittest.TestCase):
             return
         require(bool(os.environ.get('RUSTPILOT_DESKTOP_TOUCH_RELEASE')),
                 'Configure the reviewed 2.4.6 release directory, not the retired Stage 1 TCP runner')
-        command = None
+        command = self.aggregator_command()
         if self.meter.label == 'T10':
             command = [sys.executable, str(ROOT / 'tests/stage2_gate_driver.py')]
         self.mcp = Stdio(self.path, self.meter, command=command)
         self.addCleanup(self.cleanup_session)
         self.mcp.initialize()
+        sample = listeners({'23847'})
+        require(not sample, 'Retired port has a listener during the private stdio phase')
+        print(f'{self.meter.label} private-stdio 23847 listeners={len(sample)}', flush=True)
+        if self.meter.label == 'T13':
+            record('t13_private_bind', port=23847, listener_count=len(sample))
         if self.meter.label == 'T9':
             self.clipboard()
             self.setup_done = time.perf_counter()
+
+    def aggregator_command(self):
+        return None
+
+    def paste_fixture(self):
+        return notepad(self.directory)
 
     def cleanup_session(self):
         try:
@@ -827,9 +847,13 @@ class Live(unittest.TestCase):
         self.assert_encrypted_files()
 
     def test_T12_paste(self):
+        with event_window('T12'):
+            self.check_owned_paste()
+
+    def check_owned_paste(self):
         self.clipboard()
         self.capture('TEST_PASTE_CANARY', PASTE)
-        with notepad(self.directory) as (hwnd, editor, owner):
+        with self.paste_fixture() as (hwnd, editor, owner):
             # Focus the blank fixture before entering blind mode. No observation
             # or desktop call follows activation of blind mode; paste is real.
             if not notepad_has_focus(hwnd, editor):
@@ -867,33 +891,53 @@ class Live(unittest.TestCase):
     def test_T13_proxy_observe_batch(self):
         with scratch() as (hwnd, _, title):
             steps = steps_for(hwnd)
-            for steady in (False, True):
-                self.meter.steady = steady
-                # Warm and validate both private sessions before reporting the
-                # second pair. Only write-to-response timestamps are timed.
-                assert_observation(self.call('desktop_observe', hwnd=str(hwnd), mode='text'), hwnd, title)
-                assert_batch(self.call('desktop_batch', steps=steps), steps, hwnd, title)
+            assert_observation(self.call('desktop_observe', hwnd=str(hwnd), mode='text'), hwnd, title)
+            assert_batch(self.call('desktop_batch', steps=steps), steps, hwnd, title)
+            # Change owned UI after warming both routes. A cached warm reply cannot
+            # contain this newly generated title. Persist only the assertion outcome.
+            changed = f'RP freshness {uuid4().hex}'
+            with scratch_title(hwnd, title, changed):
+                self.meter.steady = True
+                frame = self.mcp.request(*tool('desktop_observe', hwnd=str(hwnd), mode='text'))
+                assert_no_images(frame)
+                result = payload(frame)
+                proof = assert_observation(result, hwnd, changed)
+                require(title not in walk(result), 'Steady observation still contained the warm title')
+                record('live_route', method='tools/call', tool='desktop_observe', mode='text',
+                       transport='aggregator-stdio', backend=proof['engine'], fresh=proof['fresh'],
+                       freshness_check='post-warm-title-change-observed', response_id=frame['id'],
+                       result='owned-scratch-uia-verified')
+                assert_batch(self.call('desktop_batch', steps=steps), steps, hwnd, changed)
 
     def test_T14_regression_and_cleanup(self):
         require(type(self).passed == {'T8', 'T9', 'T10', 'T11', 'T12', 'T13'},
                 'T14 requires T8–T13 to pass in the same live invocation with zero skips')
         with self.subtests_environment() as env:
-            scan = self.local_check([sys.executable, 'scripts/secret_scan.py'], env, 30)
+            scan = self.local_check([sys.executable, '-u', '-B', 'scripts/secret_scan.py'], env, 30)
             require(scan == 0, 'Repository secret scan failed')
             script = ('import sys, unittest\n'
                       'sys.path.insert(0, "tests")\n'
                       'from stage2_live_support import run_stage1\n'
                       'run_stage1(unittest.defaultTestLoader.loadTestsFromName("test_stage1_desktop_touch.Live"))\n')
             env['RUSTPILOT_STAGE1_LIVE'] = '1'
+            if RECEIPT_ENV in os.environ:
+                env[RECEIPT_ENV] = os.environ[RECEIPT_ENV]
             # An exclusive lab only: no public/tunnel process and no Stage 2
             # aggregator is running now. The old Stage 1 transport is not Stage 2 evidence.
             runner = [POWERSHELL, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                      '-File', 'scripts/start_desktop_touch.ps1', '-Stage1LabOnly', '-Action']
-            require(self.local_check([*runner, 'Start'], env, 620) == 0, 'Stage 1 lab runner did not start')
-            try:
-                regression = self.local_check([sys.executable, '-c', script], env, 180, stage1=True)
-            finally:
-                require(self.local_check([*runner, 'Stop'], env, 45) == 0, 'Stage 1 lab runner did not stop')
+                      '-File', 'scripts/start_desktop_touch.ps1', '-Stage1LabOnly', '-Exclusive', '-Action']
+            # Own Start before it or its detached worker can run, and keep the
+            # Job live through regression. Closing it also covers partial start.
+            with owned_job([*runner, 'Start'], cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL) as start:
+                require(start.wait(timeout=15) == 0, 'Stage 1 lab runner did not start')
+                self.assert_lab_loopback('start')
+                regression = self.local_check([sys.executable, '-u', '-B', '-c', script], env, 60, stage1=True)
+                self.assert_lab_loopback('end')
+            deadline = time.monotonic() + 3
+            while (remaining := listeners({'23847'})) and time.monotonic() < deadline:
+                time.sleep(.05)
+            require(not remaining, 'Owned Stage 1 lab listener did not stop')
             require(regression == 0, 'Full live Stage 1 regression did not pass seven tests with zero skips')
             print('T14 Stage 1: 7 passed, 0 failures, 0 skips; T5 PASS_RUST_UIA', flush=True)
         require(not any(path.exists() for path in type(self).directories if path != self.directory),
@@ -901,6 +945,13 @@ class Live(unittest.TestCase):
         require(not any(self.directory.iterdir()), 'T14 left files in its temporary directory')
         self.assert_no_repo_state()
         print('T14 cleanup: prior temporary directories removed, no repository vault data, secret scan passed', flush=True)
+
+    @staticmethod
+    def assert_lab_loopback(phase):
+        sample = listeners({'23847'})
+        require(sample == ['127.0.0.1:23847'], 'Stage 1 lab listener is not exclusively IPv4 loopback')
+        record('t14_loopback_sample', phase=phase, listener_count=len(sample), address=sample[0])
+        print(f'T14 lab {phase}: 127.0.0.1:23847 only', flush=True)
 
     @contextmanager
     def subtests_environment(self):

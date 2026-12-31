@@ -4,9 +4,28 @@
 | --- | --- | --- |
 | 0 | Scaffolded | [Stage 0 report](STAGE_0_REPORT.md); pass the staged secret scan before publishing. |
 | 1 | PASS · reviewer SHIP | [Stage 1 report](STAGE_1_REPORT.md): owned loopback 2.4.6, T1–T7 live 7/7 in 7.737 s, zero skips. T5 `PASS_RUST_UIA` on PID-bound disposable Helium, no CDP. |
-| 2 | HOLD · step 3 deterministic gate | [Step 3 evidence and limits](STAGE_2_REPORT.md#current-gate-evidence--hold-step-3). Offline only. [Authorized live gate](STAGE_2_LIVE_GATE.md), independent review and actual tunnel evidence outstanding. |
-| 3 | Blocked | Do not begin until Stage 2 is independently verified and accepted. |
+| 2 | PASS (Ready for Stage 3) | [Accepted local gate](STAGE_2_REPORT.md#accepted-local-gate-evidence); independent reviewer SHIP. |
+| 3 | Ready · not started | Prove the deployed tunnel cannot bypass the verified local boundary. |
 | 4 | Not started | Require a verified Stage 3 launch and tunnel before the dummy-secret voice test. |
+
+### Stage 2 PASS (Ready for Stage 3)
+
+- `env -u RUSTPILOT_STAGE1_LIVE -u RUSTPILOT_STAGE2_LIVE -u RUSTPILOT_BOUNDARY_REAL -u RUSTPILOT_VAULT_PATH .venv/Scripts/python.exe -u -B -m unittest discover -s tests -v` — 57 passed, 15 expected skips, 0 failures/errors (34.421 s). `.venv/Scripts/python.exe -u -B -m unittest discover -s tests -p test_stage2_owned_job.py -v` — exit 0, both cleanup subtests, 0.304 s; independently verified.
+- `.venv/Scripts/python.exe -u -B tests/stage2_live_gate.py --live` — exit 0 in 73.266 s wall, all live phases and nested Stage 1 passed without skips. Receipt: `%TEMP%/rp-stage2-receipt-u2nawtyh/timings.jsonl`. Correlated fresh Rust UIA response over aggregator stdio and exclusive T14 loopback samples verified.
+- Post-teardown gate: zero new processes, listeners, clipboard formats and Event 26 records in both channels; isolated fixture removed. Historical failures did not recur. Next: Stage 3 deployed-tunnel non-bypass proof, not covered by Stage 2.
+
+### Historical Stage 2 HOLD — fresh owner-desktop follow-up
+
+- `git status -sb`, `git rev-parse --short HEAD`, and `git diff --stat` were separately denied by the shell guard. None was rerouted; revision and index remain unverified. No staging or commit was attempted.
+- `env -u RUSTPILOT_STAGE1_LIVE -u RUSTPILOT_STAGE2_LIVE -u RUSTPILOT_BOUNDARY_REAL -u RUSTPILOT_VAULT_PATH .venv/Scripts/python.exe -u -B -m unittest discover -s tests -q` — 71 tests, 15 expected live skips, zero failures (34.868 s).
+- `env RUSTPILOT_STAGE2_LIVE=1 RUSTPILOT_DESKTOP_TOUCH_RELEASE=tmp/desktop-touch/releases/v2.4.6 PYTHONPATH='src;tests' .venv/Scripts/python.exe -u -B -m unittest test_stage2_aggregator.Live.test_T12_paste -q` — one real unmodified Notepad trial succeeded (3291.27 ms; 2082 B, 521 estimated text tokens). Adjacent one-minute System/Application Popup Event 26 queries each returned 0; these are not timestamp-pinned per-trial evidence. Passive `Get-NetTCPConnection` checks found no entries on 23847/23848 before or after. The guard denied the controlled wider-wait WinForms/Notepad trial wrapper and targeted T3 Stage1LabOnly wrapper; neither was rerouted. T12 root cause remains inconclusive; T3 and live gate readiness remain unverified.
+- `env -u RUSTPILOT_VAULT_PATH .venv/Scripts/python.exe -u -B scripts/secret_scan.py` — clean, 50 index entries and tracked working copies. Next: obtain allowed execution for the two targeted diagnostics, then (only if ready) record one clean live gate with the [unified receipt](STAGE_2_LIVE_GATE.md#evidence-and-teardown) for review. No T1–T14 gate or acceptance claimed.
+
+### Stage 2 HOLD — owner-desktop preparation (2026-12-30)
+
+- `env -u RUSTPILOT_STAGE1_LIVE -u RUSTPILOT_STAGE2_LIVE -u RUSTPILOT_BOUNDARY_REAL -u RUSTPILOT_VAULT_PATH .venv/Scripts/python.exe -u -B -m unittest discover -s tests -q` — final offline run: 71 tests, 56 passed, 15 expected live skips, 0 failures (34.173 s). A separate isolated temporary DPAPI dummy fixture verified `.env` export, vault deletion, and directory cleanup without clipboard use.
+- `.venv/Scripts/python.exe -u -B scripts/secret_scan.py` — standalone follow-up scan checked 50 Git index entries and their tracked working copies; no secret markers. Pending diff, index check, and baseline lookup were denied by the shell guard; no staging performed.
+- T3 diagnostics were sanitized, not a verified fix. The T12 Event 26 cause remains unresolved. No clean T1–T14 run, live metrics, or independent request → route → result evidence. Next: isolate T12 and T3, then obtain one clean local gate and independent review. No Stage 3 advancement; actual tunnel proof remains a separate Stage 3 requirement.
 
 ### Stage 2 HOLD, step 3
 

@@ -1,11 +1,11 @@
 # rustpilot-mcp
 
-Windows accessibility MCP aggregator. Stage 2 is on HOLD; no tunnel or elevation setup is deployed by this repository.
+Windows accessibility MCP aggregator. Stage 2 passed its local gate and is ready for Stage 3. No tunnel or elevation setup is deployed by this repository.
 
 - [Architecture and acceptance gates](docs/ARCHITECTURE.md)
 - [Stage status](docs/STAGE_STATUS.md)
 - [Supported Windows transport and privacy boundary](docs/STAGE_2_BOUNDARY.md)
-- [Stage 0 setup report](docs/STAGE_0_REPORT.md)
+- [Stage 2 local live gate and evidence requirements](docs/STAGE_2_LIVE_GATE.md)
 - [Agent and public-repository rules](AGENTS.md)
 
 Run `python -m unittest discover -s tests` after installing the project to verify the secret guard and inert regressions. Ordinary discovery skips live desktop and clipboard checks. After staging changes, run `python scripts/secret_scan.py` before committing or pushing.
@@ -25,4 +25,4 @@ try {
 }
 ```
 
-The enabled suite fails if it cannot verify the repository-owned runner. If Helium is not running, its check reports `SKIPPED_NOT_RUNNING` and the Helium gate remains unverified.
+The enabled suite fails if it cannot verify the repository-owned runner. The Helium check uses a disposable profile and does not attach to existing browser tabs. The gate is unverified if the fixture cannot run.
