@@ -26,6 +26,8 @@ POWERSHELL = str(SYSTEM32 / 'WindowsPowerShell/v1.0/powershell.exe')
 SCRATCH_BUTTON = 'Stage one UIA button'
 SCRATCH_LABEL = 'Stage one scratch editor'
 WM_CLOSE, WM_GETTEXT = 0x0010, 0x000D
+# Set only by the T14-owned nested bootstrap over private stdin.
+t14_listener_pid = None
 
 
 class Client(ProbeClient):
@@ -33,9 +35,44 @@ class Client(ProbeClient):
 
     def __init__(self):
         super().__init__()
+        self.receipt_case = None
+        self._assertion_route = None
+        self._owned_listener_correlation = None
         self.request_labels = 0
         self.response_observations = []
         self.matched_responses = 0
+
+    def assert_observed(self, result, correlation):
+        from stage2_receipts import assertion, record
+
+        if self.receipt_case is not None:
+            route, self._assertion_route = self._assertion_route, None
+            owned_terminal = result == 'owned-terminal-uia-pattern-verified' and t14_listener_pid is not None
+            if owned_terminal:
+                from stage2_live_support import require
+
+                require(correlation is not None and self._owned_listener_correlation == correlation,
+                        'Missing verified T14 terminal listener route')
+            assertion(self.receipt_case, correlation, result, route)
+            if owned_terminal:
+                record('t14_owned_terminal_outcome', case='T14 T3', correlation=correlation,
+                       role='owned-pinned-release-listener', outcome=result, listener_internal_dispatch='unverified')
+
+    def tools_with_correlation(self):
+        page, correlation = self.request_with_correlation('tools/list', {})
+        while cursor := page.pop('nextCursor', None):
+            more, correlation = self.request_with_correlation('tools/list', {'cursor': cursor})
+            page['tools'].extend(more['tools'])
+            page['nextCursor'] = more.get('nextCursor')
+        if not page['tools']:
+            raise RuntimeError('Empty tool manifest')
+        return page, correlation
+
+    def call_with_correlation(self, name, **arguments):
+        result, correlation = self.request_with_correlation('tools/call', {'name': name, 'arguments': arguments})
+        if result.get('isError'):
+            raise RuntimeError(f'{name} reported a tool error')
+        return result['content'], correlation
 
     def _response(self, size, label=None, *, complete=True):
         from stage2_live_support import emit_stage1_observation
@@ -73,21 +110,50 @@ class Client(ProbeClient):
             raise RuntimeError('Stage 1 HTTP response unverified') from None
 
     def request(self, method, params, *, notification=False):
+        return self.request_with_correlation(method, params, notification=notification)[0]
+
+    def request_with_correlation(self, method, params, *, notification=False):
+        from stage2_receipts import exchange
+
+        self._assertion_route = None
+        self._owned_listener_correlation = None
         message = {'jsonrpc': '2.0', 'method': method, 'params': params}
+        tool = params.get('name') if method == 'tools/call' else None
+        detail = params.get('arguments', {}).get('detail') if tool == 'screenshot' else None
         if not notification:
             self.sequence += 1
             self.request_labels += 1
             message['id'] = self.sequence
+            exchange(self.receipt_case, self.request_labels, method, tool, detail=detail)
+        elif method == 'notifications/initialized':
+            exchange(self.receipt_case, self.request_labels, method)
         conn = http.client.HTTPConnection('127.0.0.1', 23847, timeout=30)
+        from stage2_receipts import legacy_dispatch
+
+        with legacy_dispatch(self.receipt_case, self.request_labels, message.get('id'), method, tool) as attempt:
+            return self._send_and_match(conn, message, method, notification, tool, detail, attempt)
+
+    def _send_and_match(self, conn, message, method, notification, tool, detail, attempt):
+        from stage2_receipts import exchange
+
         try:
-            conn.request('POST', '/mcp', json.dumps(message), self.headers)
+            data = json.dumps(message)
+            self._verify_before_send(conn)
+            conn.request('POST', '/mcp', data, self.headers)
+            if attempt is not None:
+                attempt.sent()
             with conn.getresponse() as response:
                 if notification or response.status != 200:
                     raw = self._read_body(response)
                     if raw:
                         self._response(len(raw))
                     if notification and response.status == 202 and not raw:
-                        return
+                        if method == 'notifications/initialized':
+                            self._verify_after_reply(method)
+                            if attempt is not None:
+                                attempt.ack()
+                            exchange(self.receipt_case, self.request_labels, method, outcome='accepted')
+                        return None, None
                     raise RuntimeError('Unexpected Stage 1 HTTP status or notification response')
                 session = response.getheader('Mcp-Session-Id')
                 if method == 'initialize' and session:
@@ -101,11 +167,69 @@ class Client(ProbeClient):
                         self._response(len(raw))
                         raise RuntimeError('Unexpected MCP media type')
                     reply, matched = self._observe(len(raw), lambda: self._count(raw), self.request_labels)
+                if matched:
+                    self._verify_after_reply(method, tool)
+                    result = reply.get('result')
+                    outcome = ('rpc-error' if 'error' in reply else
+                               'tool-error' if isinstance(result, dict) and result.get('isError') is True else 'result')
+                    if attempt is not None:
+                        attempt.ack(error=outcome != 'result')
+                    self._assertion_route = exchange(self.receipt_case, self.request_labels, method, tool,
+                                                     outcome=outcome, detail=detail)
                 if not matched or 'error' in reply:
                     raise RuntimeError('Invalid or error Stage 1 RPC response')
-                return reply['result']
+                route = self._assertion_route
+                return reply['result'], route['correlation'] if route else None
         except (http.client.HTTPException, ValueError, RecursionError):
             raise RuntimeError('Stage 1 HTTP response unverified') from None
+        finally:
+            conn.close()
+
+    def _verify_before_send(self, conn):
+        if t14_listener_pid is not None:
+            from stage2_legacy_owner import LegacyOwner
+
+            LegacyOwner.before_send(conn, t14_listener_pid)
+            conn.auto_open = 0  # Never reconnect to an unverified socket.
+
+    def _verify_after_reply(self, method, tool=None):
+        if t14_listener_pid is not None:
+            from stage2_legacy_owner import LegacyOwner
+            from stage2_receipts import legacy_correlation, record
+
+            LegacyOwner.after_reply(t14_listener_pid)
+            correlation = legacy_correlation(self.receipt_case, self.request_labels, method)
+            if tool == 'terminal':
+                self._owned_listener_correlation = correlation
+            record('backend_listener_route', case=self.receipt_case, correlation=correlation,
+                   tool=tool or method, role='owned-pinned-release-listener',
+                   proof='established-socket-owner-and-stable-exclusive-loopback-bind',
+                   listener_internal_dispatch='unverified')
+
+    def close(self):
+        if self.receipt_case is None:
+            return super().close()
+        if 'Mcp-Session-Id' not in self.headers:
+            return
+        from stage2_receipts import exchange, legacy_dispatch
+
+        method = 'session-close'
+        exchange(self.receipt_case, self.request_labels, method)
+        conn = http.client.HTTPConnection('127.0.0.1', 23847, timeout=5)
+        try:
+            with legacy_dispatch(self.receipt_case, self.request_labels, None, method, None) as attempt:
+                self._verify_before_send(conn)
+                conn.request('DELETE', '/mcp', headers=self.headers)
+                if attempt is not None:
+                    attempt.sent()
+                with conn.getresponse() as response:
+                    if response.status not in (200, 202, 204, 405):
+                        raise RuntimeError('Session cleanup failed')
+                    self._verify_after_reply(method)
+                    if attempt is not None:
+                        attempt.ack(error=response.status == 405)
+                    exchange(self.receipt_case, self.request_labels, method,
+                             outcome='not-supported' if response.status == 405 else 'accepted')
         finally:
             conn.close()
 
@@ -274,6 +398,8 @@ class Live(unittest.TestCase):
 
     def setUp(self):
         self.client = Client()
+        if 'RUSTPILOT_GATE_RECEIPT' in os.environ:
+            self.client.receipt_case = 'T14 ' + self._testMethodName.split('_', 2)[1]
         self.addCleanup(self.client.close)
         if self._testMethodName[:7] not in ('test_T1', 'test_T7'):
             self.client.initialize()
@@ -300,12 +426,13 @@ class Live(unittest.TestCase):
     def test_T1_manifest(self):
         with self.measure('T1'):
             self.client.initialize()
-            manifest = self.client.tools()
+            manifest, correlation = self.client.tools_with_correlation()
         expected = json.loads(MANIFEST.read_text(encoding='utf-8'))
         self.assertEqual(len(manifest['tools']), 32)
         self.assertTrue(manifest == expected, 'Changed tool manifest')
         names = {tool['name'] for tool in manifest['tools']}
         self.assertTrue({'desktop_discover', 'desktop_act', 'screenshot', 'terminal', 'run_macro'} <= names)
+        self.client.assert_observed('manifest-verified', correlation)
 
     def assert_scratch_uia(self, raw, hwnd, title):
         data = json.loads(raw)
@@ -322,8 +449,9 @@ class Live(unittest.TestCase):
 
     def inspect_editor(self, hwnd, title, label):
         with self.measure(label):
-            parts = self.client.call('screenshot', hwnd=str(hwnd), detail='text', ocrFallback='never')
+            parts, correlation = self.client.call_with_correlation('screenshot', hwnd=str(hwnd), detail='text', ocrFallback='never')
         self.assert_scratch_uia(text(parts), hwnd, title)
+        self.client.assert_observed('owned-uia-text-verified', correlation)
 
     def test_T2_text(self):
         with scratch() as (hwnd, _, title):
@@ -338,7 +466,7 @@ class Live(unittest.TestCase):
                                           creationflags=subprocess.CREATE_NO_WINDOW).strip()
         with scratch_console() as (hwnd, prompt):
             with self.measure('T3'):
-                parts = self.client.call('terminal', action='run', paneId=str(hwnd), input='Invoke-Stage1Probe',
+                parts, correlation = self.client.call_with_correlation('terminal', action='run', paneId=str(hwnd), input='Invoke-Stage1Probe',
                                          timeoutMs=5000,
                                          sendOptions={'preferClipboard': False, 'method': 'background'},
                                          readOptions={'source': 'uia'}, until={'mode': 'pattern', 'pattern': 'RC=0'})
@@ -364,6 +492,7 @@ class Live(unittest.TestCase):
             self.assertTrue(frame[:2] == ['RUSTPILOT_STAGE1_OK', version], 'Unexpected child PowerShell stdout')
             self.assertTrue(frame[2:3] == ['RC=0'], 'Child PowerShell exit was not zero after exactly two lines')
             self.assertTrue(frame[3:] in ([], [prompt]), 'Unexpected content after child PowerShell exit')
+            self.client.assert_observed('owned-terminal-uia-pattern-verified', correlation)
 
     def test_T4_macro(self):
         with scratch() as (hwnd, editor, title):
@@ -374,7 +503,7 @@ class Live(unittest.TestCase):
                                                      'use_clipboard': False, 'forceKeystrokes': True}},
                      {'tool': 'screenshot', 'params': {'hwnd': str(hwnd), 'detail': 'text', 'ocrFallback': 'never'}}]
             with self.measure('T4'):
-                parts = self.client.call('run_macro', steps=steps, stop_on_error=True)
+                parts, correlation = self.client.call_with_correlation('run_macro', steps=steps, stop_on_error=True)
             result = json.loads(text(parts))
             self.assertEqual((result['steps_total'], result['steps_completed']), (3, 3))
             self.assertEqual([(r['step'], r['tool'], r['ok']) for r in result['results']],
@@ -388,14 +517,23 @@ class Live(unittest.TestCase):
                                                         0x0002, 1000, ctypes.byref(chars)),
                             'Scratch editor text read did not respond')
             self.assertTrue(chars.value == len(marker) and value.value == marker, 'Scratch editor text mismatch')
+            self.client.assert_observed('ordered-macro-and-owned-editor-verified', correlation)
 
     def test_T5_helium(self):
         if __package__:
             from .helium_check import check_helium
         else:
             from helium_check import check_helium
+        from stage2_receipts import assertion, record
+
+        fields = dict(case='T14 T5', correlation='T14 T5 native-sample', transport='local-subprocess',
+                      backend='rust-uia')
         with self.measure('T5'):
+            record('live_request_attempt', **fields)
             check_helium(self.client)
+            route = dict(fields, result='PASS_RUST_UIA')
+            record('live_route', **route)
+            assertion('T14 T5', fields['correlation'], 'native-uia-verdict-verified', route)
 
     def test_T6_payload(self):
         # diffMode is desktop-wide even with hwnd in 2.4.6. Use the scoped text tier.
@@ -403,7 +541,7 @@ class Live(unittest.TestCase):
             self.inspect_editor(hwnd, title, 'T6 text')
             compact = self.bytes
             with self.measure('T6 image'):
-                parts = self.client.call('screenshot', hwnd=str(hwnd), detail='image',
+                parts, correlation = self.client.call_with_correlation('screenshot', hwnd=str(hwnd), detail='image',
                                          mode='background', confirmImage=True)
             images = [p for p in parts if p['type'] == 'image']
             self.assertEqual(len(images), 1)
@@ -423,6 +561,7 @@ class Live(unittest.TestCase):
             self.assertEqual((capture['mimeType'], capture['width'], capture['height']), ('image/png', width, height))
             self.assertFalse(any(item.get('hints', {}).get('captureBlocked') for item in metadata))
             self.assertLess(compact, self.bytes)
+            self.client.assert_observed('owned-inline-png-and-budget-verified', correlation)
             print(f'T6 byte reduction: {1 - compact / self.bytes:.2%}', flush=True)
 
     def test_T7_scan(self):

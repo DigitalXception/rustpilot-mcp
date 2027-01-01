@@ -220,6 +220,13 @@ class MCP:
         correlation = f'boundary-http-request-{self._request_labels:02d}'
         req = request(method, params, self.seq)
         metrics = {}
+        capture = getattr(self.test, '_dispatch_capture', None)
+        observed = method == 'tools/call' and capture is not None
+        if observed:
+            fields = dict(case='boundary', correlation=correlation, method=method,
+                          transport='loopback-http-relay' if self.evidence is not None else 'loopback-http',
+                          tool=params['name'])
+            record('live_request_attempt', **fields)
         status, _, frame = exchange(self.port, req, session=self.session, sizes=self.sizes, metrics=metrics,
                                     evidence=self.evidence, correlation=correlation)
         self.test.assertEqual(status, 200)
@@ -228,6 +235,10 @@ class MCP:
                              and 'result' in frame and 'error' not in frame,
                              'Invalid or unexpected boundary RPC response ID')
         result = frame['result']
+        if observed:
+            outcome = 'tool-error' if result.get('isError') else 'result'
+            capture.observe(self.seq, 'boundary', correlation, params['name'], outcome)
+            record('live_route', **fields, result=outcome)
         if self.evidence is not None:
             boundary_row(self.evidence, 'boundary_http', correlation=correlation, method=method,
                          http_status=status, **metrics)
@@ -306,7 +317,7 @@ class BoundaryFixture(unittest.TestCase):
         while self.retired == self.port:
             self.retired = free_fixture_port()
 
-    def launch(self, release, *, http=False, configured=True, native_disabled=False, capture_stdout=False):
+    def launch(self, release, *, http=False, configured=True, native_disabled=False, capture_stdout=False, audit=None):
         env = child_env(self.directory, release)
         if http and configured:
             env['RUSTPILOT_MCP_HTTP_BEARER'] = TEST_BEARER
@@ -320,13 +331,17 @@ class BoundaryFixture(unittest.TestCase):
         if http:
             code = HTTP_EOF + code
         args = [sys.executable, '-c', code] + (['--http'] if http else [])
-        return subprocess.Popen(args, env=env, cwd=ROOT, stdin=subprocess.PIPE,
+        spawn = audit.spawn if audit is not None else subprocess.Popen
+        return spawn(args, env=env, cwd=ROOT, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL, stderr=subprocess.PIPE,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
 
     @contextmanager
-    def server(self, release, *, native_disabled=False, evidence=None):
-        with self.launch(release, http=True, native_disabled=native_disabled) as proc:
+    def server(self, release, *, native_disabled=False, evidence=None, audit=None):
+        self._dispatch_capture = audit
+        if audit is not None:
+            self.addCleanup(audit.close)
+        with self.launch(release, http=True, native_disabled=native_disabled, audit=audit) as proc:
             try:
                 stop = time.monotonic() + 12
                 while time.monotonic() < stop and proc.poll() is None:
@@ -396,7 +411,9 @@ class Boundary(BoundaryFixture):
                 self.assertEqual(diagnostic.strip(), b'RUSTPILOT_RETIRED_ENDPOINT_CONFLICT')
 
     def test_http_pipe_routes_auth_and_native_freshness(self):
-        with self.server(self.release), fixed_route_relay(self.port) as relay:
+        from stage2_dispatch_capture import Capture
+
+        with self.server(self.release, audit=Capture()), fixed_route_relay(self.port) as relay:
             self.assert_retired_closed()
             self.assertEqual(exchange(relay, INIT, authorized=False)[0], 401)
             self.assertEqual(self._denied_route_status(relay), 404)
@@ -404,7 +421,9 @@ class Boundary(BoundaryFixture):
             batch = self.result(mcp.call('desktop_batch', **SLEEP))
             self.assertEqual(batch['steps_completed'], 1)
             self.assertNotIn('backend', batch)
-            read = self.result(mcp.call('desktop_observe', hwnd='00041'))
+            reply, correlation = mcp.call_with_correlation('desktop_observe', hwnd='00041')
+            read = self.result(reply)
+            self.require_boundary_dispatch(correlation, native=True)
             self.assertEqual(read['provenance'], {'engine': 'rust-uia', 'fresh': True})
             self.assertEqual(read['window']['title'], 'dummy-read-1')
             steps = [{'tool': 'screenshot', 'params': {'hwnd': '41'}}]
@@ -415,13 +434,20 @@ class Boundary(BoundaryFixture):
             self.error(mcp.call('desktop_batch', steps=steps), NATIVE_FAIL)
             self.result(mcp.call('blind_mode_enter', reason='dummy-boundary-check'))
             before = self.result(mcp.call('blind_mode_status'))['upstream_dispatch_count']
-            self.error(mcp.call('desktop_observe', hwnd='41'), 'BLIND_MODE_ACTIVE')
-            self.error(mcp.call('desktop_batch', steps=steps), 'BLIND_MODE_ACTIVE')
+            for tool, args in (('desktop_observe', {'hwnd': '41'}), ('desktop_batch', {'steps': steps})):
+                reply, correlation = mcp.call_with_correlation(tool, **args)
+                self.error(reply, 'BLIND_MODE_ACTIVE')
+                self.require_boundary_dispatch(correlation, native=False)
             self.assertEqual(self.result(mcp.call('blind_mode_status'))['upstream_dispatch_count'], before)
             self.assert_retired_closed()
 
     def test_stdio_pipe_and_graceful_eof(self):
-        with self.launch(self.release, capture_stdout=True) as proc:
+        from rustpilot_mcp.dispatch_audit import Outcome, Route
+        from stage2_dispatch_capture import Capture
+
+        audit = Capture()
+        self.addCleanup(audit.close)
+        with self.launch(self.release, capture_stdout=True, audit=audit) as proc:
             queue = Queue()
 
             def read():
@@ -440,8 +466,11 @@ class Boundary(BoundaryFixture):
                 self.assertEqual(json.loads(queue.get(timeout=10))['result']['serverInfo']['name'], 'rustpilot-mcp')
                 send({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
                 send(request('tools/call', {'name': 'desktop_batch', 'arguments': SLEEP}, 2))
-                reply = json.loads(queue.get(timeout=10))['result']
-                self.assertEqual(self.result(reply)['results'][0]['tool'], 'sleep')
+                frame = json.loads(queue.get(timeout=10))
+                self.assertEqual(frame['id'], 2)
+                self.assertEqual(self.result(frame['result'])['results'][0]['tool'], 'sleep')
+                self.assertEqual(audit.observe(2, 'boundary', 'boundary-stdio-request-01', 'desktop_batch', 'result'),
+                                 (Outcome.COMPLETE, ((Route.DESKTOP_STDIO, 'run_macro', Outcome.ACK),)))
                 self.assert_retired_closed()
                 proc.stdin.close()
                 self.assertEqual(proc.wait(timeout=10), 0)
@@ -473,9 +502,11 @@ class Boundary(BoundaryFixture):
         # desktop are required before running this test.
         release = Path(os.environ['RUSTPILOT_DESKTOP_TOUCH_RELEASE'])
         self.assertTrue(release.is_absolute() and (release / 'dist' / 'index.js').is_file())
+        from stage2_dispatch_capture import Capture
+
         evidence = []
         self._verify_boundary_routes(
-            evidence, scratch_scope=scratch(), server_scope=self.server(release, evidence=evidence),
+            evidence, scratch_scope=scratch(), server_scope=self.server(release, evidence=evidence, audit=Capture()),
             relay_scope=fixed_route_relay(self.port, evidence=evidence),
         )
 
@@ -497,14 +528,35 @@ class Boundary(BoundaryFixture):
                     assert_batch(data, steps, hwnd, title)
                 else:
                     assert_observation(data, hwnd, title)
+                self.require_boundary_dispatch(correlation, native=True)
                 boundary_row(evidence, 'live_route', case='boundary', correlation=correlation, method='tools/call',
                              tool=tool, verified_leg=leg, mode='text', target='owned-scratch',
                              transport='loopback-http-relay-to-aggregator', backend='rust-uia', fresh=True,
                              result='owned-scratch-uia-verified')
             self.error(mcp.call('desktop_observe', hwnd=str(2**64 - 1)), NATIVE_FAIL)
-            self.result(mcp.call('blind_mode_enter', reason='dummy-boundary-check'))
-            self.error(mcp.call('desktop_observe', hwnd=hwnd), 'BLIND_MODE_ACTIVE')
+            reply, lock = mcp.call_with_correlation('blind_mode_enter', reason='dummy-boundary-check')
+            self.result(reply)
+            capture = getattr(self, '_dispatch_capture', None)
+            if capture is not None:
+                from rustpilot_mcp.dispatch_audit import Outcome, Route
+
+                require(capture.matches.get(('boundary', lock)) ==
+                        (Outcome.COMPLETE, ((Route.CONTROL, 'blind_mode_enter', Outcome.ACK),)),
+                        'Boundary blind enter did not reach local control')
+            denied, correlation = mcp.call_with_correlation('desktop_observe', hwnd=hwnd)
+            self.error(denied, 'BLIND_MODE_ACTIVE')
+            self.require_boundary_dispatch(correlation, native=False)
             self.assert_retired_closed()
+
+    def require_boundary_dispatch(self, correlation, *, native):
+        from rustpilot_mcp.dispatch_audit import Outcome, Route
+
+        capture = getattr(self, '_dispatch_capture', None)
+        if capture is not None:
+            expected = ((Outcome.COMPLETE, ((Route.NATIVE_STDIO, 'native_uia_observe', Outcome.ACK),))
+                        if native else (Outcome.DENIED, ()))
+            require(capture.matches.get(('boundary', correlation)) == expected,
+                    'Boundary dispatch did not match independently checked outcome')
 
     @staticmethod
     def _denied_route_status(relay):

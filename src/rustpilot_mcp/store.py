@@ -20,6 +20,8 @@ import threading
 import time
 from typing import NamedTuple
 
+from . import dispatch_audit
+
 
 _MAX_SECRET = 65_536
 _MAX_STORE = 16 * 1024 * 1024
@@ -150,7 +152,13 @@ def _dpapi(buf, *, protect):
     call = crypt.CryptProtectData if protect else crypt.CryptUnprotectData
     try:
         # CRYPTPROTECT_UI_FORBIDDEN; no CRYPTPROTECT_LOCAL_MACHINE flag.
-        _require(call(C.byref(source), None, None, None, None, 1, C.byref(out)))
+        operation = "protect" if protect else "unprotect"
+        with dispatch_audit.dispatch(dispatch_audit.Route.DPAPI, operation) as attempt:
+            ok = call(C.byref(source), None, None, None, None, 1, C.byref(out))
+            if attempt is not None:
+                attempt.sent()
+                attempt.ack(error=not ok)
+        _require(ok)
         _require(out.data and 0 < out.size <= _MAX_STORE)
         result = bytearray(out.size)
         C.memmove((C.c_ubyte * out.size).from_buffer(result), out.data, out.size)
@@ -576,7 +584,12 @@ def _send_keys(user, *events):
             _Input(1, _InputData(keyboard=_KeyboardInput(vk, 0, 0 if down else 2, 0, 0)))
             for vk, down in items
         ))
-        return user.SendInput(len(array), array, C.sizeof(_Input))
+        with dispatch_audit.dispatch(dispatch_audit.Route.INPUT, "send_input") as attempt:
+            accepted = user.SendInput(len(array), array, C.sizeof(_Input))
+            if attempt is not None:
+                attempt.sent()
+                attempt.ack(error=accepted != len(array))
+            return accepted
 
     sent = send(events)
     if sent != len(events):

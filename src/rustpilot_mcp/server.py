@@ -30,6 +30,7 @@ from starlette.responses import JSONResponse
 
 from .blind_gate import (BLIND_MODE_ACTIVE, OWNER_ASSIST_ACTIVE, AlreadyRunning, ResultScrubber,
                          ShutdownCleanupFailed, UnsafeOutput, gate, own_windows_session)
+from . import dispatch_audit
 from .desktop_output import project
 from .health import PROBE_PATHS, probe_response
 from .png import MAX_PNG_BYTES, canonical_png, valid_dimensions
@@ -501,7 +502,13 @@ async def blind_mode_enter(reason: str) -> _Reply:
     """Lock all desktop tools before sensitive UI is opened. Give a non-secret reason."""
     if gate.desktop_uncertain:
         raise _quarantined()
-    gate.enter(_string(reason, 500))
+    reason = _string(reason, 500)
+    with dispatch_audit.dispatch(dispatch_audit.Route.CONTROL, 'blind_mode_enter') as attempt:
+        if attempt is not None:
+            attempt.sent()
+        gate.enter(reason)
+        if attempt is not None:
+            attempt.ack()
     return _state_result()
 
 
@@ -562,6 +569,17 @@ async def vault_delete(name: str) -> _Reply:
 
 
 async def _call_tool(request: types.CallToolRequest) -> types.ServerResult:
+    if not dispatch_audit.enabled():
+        return await _execute_tool(request)
+    try:
+        wire_id = mcp._mcp_server.request_context.request_id
+    except LookupError:
+        return await _execute_tool(request)
+    with dispatch_audit.exchange(wire_id, request.params.name):
+        return await _execute_tool(request)
+
+
+async def _execute_tool(request: types.CallToolRequest) -> types.ServerResult:
     async with gate.serialized():
         name = request.params.name
         try:
@@ -597,6 +615,8 @@ async def _call_tool(request: types.CallToolRequest) -> types.ServerResult:
         except UnsafeOutput:
             result = _error_result("OUTPUT_BLOCKED", "Result withheld by the privacy filter.")
         except _Rejected as exc:
+            if exc.code in {"OWNER_ASSIST_ACTIVE", "BLIND_MODE_ACTIVE", "UNKNOWN_TOOL", "DESKTOP_STATE_UNCERTAIN"}:
+                dispatch_audit.denied()
             result = _error_result(exc.code, exc.message)
         except ValidationError:
             result = _error_result("INVALID_ARGUMENTS", "Invalid tool arguments. Check the tool schema.")
@@ -610,6 +630,24 @@ async def _call_tool(request: types.CallToolRequest) -> types.ServerResult:
 # Keep FastMCP's registration/discovery/transports but take over the one wire
 # handler that can execute operations or emit dynamic results.
 mcp._mcp_server.request_handlers[types.CallToolRequest] = _call_tool
+_list_tools = mcp._mcp_server.request_handlers[types.ListToolsRequest]
+
+
+async def _audited_list_tools(request: types.ListToolsRequest) -> types.ServerResult:
+    if not dispatch_audit.enabled():
+        return await _list_tools(request)
+    wire_id = mcp._mcp_server.request_context.request_id
+    with dispatch_audit.exchange(wire_id, 'tools/list'):
+        with dispatch_audit.dispatch(dispatch_audit.Route.CONTROL, 'tools/list') as attempt:
+            if attempt is not None:
+                attempt.sent()
+            result = await _list_tools(request)
+            if attempt is not None:
+                attempt.ack()
+            return result
+
+
+mcp._mcp_server.request_handlers[types.ListToolsRequest] = _audited_list_tools
 for _request in (types.ReadResourceRequest, types.GetPromptRequest):
     mcp._mcp_server.request_handlers.pop(_request, None)
 

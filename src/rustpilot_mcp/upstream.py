@@ -15,6 +15,7 @@ from typing import Any
 
 import anyio
 
+from . import dispatch_audit
 from .blind_gate import STRICT_JSON
 
 RELEASE_VERSION = "2.4.6"
@@ -180,13 +181,48 @@ class _StdioSession:
         self.pending = bytearray()
         self.next_id = 0
 
-    async def send(self, method: str, args: dict, *, request: bool = True) -> int:
+    def _frame(self, method: str, args: dict, *, request: bool = True) -> bytes:
         self.next_id += 1
         body = {"jsonrpc": "2.0", "method": method, "params": args}
         if request:
             body["id"] = self.next_id
-        await self.proc.stdin.send(json.dumps(body, ensure_ascii=True, allow_nan=False).encode() + b"\n")
+        return json.dumps(body, ensure_ascii=True, allow_nan=False).encode() + b"\n"
+
+    async def send(self, method: str, args: dict, *, request: bool = True, audit_call=None) -> int:
+        frame = self._frame(method, args, request=request)
+        attempt = None
+        if audit_call is not None:
+            route, attempts = audit_call
+            attempt = dispatch_audit.begin(route, args["name"])
+            attempts.append(attempt)
+        await self.proc.stdin.send(frame)
+        if attempt is not None:
+            attempt.sent()
         return self.next_id
+
+    async def call_tool(self, tool: str, params: dict, *, native: bool) -> DesktopReply:
+        args = {"name": tool, "arguments": params}
+        if not dispatch_audit.enabled():
+            req = await self.send("tools/call", args)
+            return await self.reply(req, tool_reply=True)
+        route = dispatch_audit.Route.NATIVE_STDIO if native else dispatch_audit.Route.DESKTOP_STDIO
+        attempts = []
+        try:
+            req = await self.send("tools/call", args, audit_call=(route, attempts))
+            reply = await self.reply(req, tool_reply=True)
+            for attempt in attempts:
+                if attempt is not None:
+                    attempt.ack(error=reply.result.get("isError", False))
+            return reply
+        except _RemoteError:
+            for attempt in attempts:
+                if attempt is not None:
+                    attempt.ack(error=True)
+            raise
+        finally:
+            for attempt in attempts:
+                if attempt is not None:
+                    attempt.finish()
 
     async def reply(self, request_id: int, *, tool_reply: bool = False) -> DesktopReply:
         while True:
@@ -304,8 +340,9 @@ class DesktopClient:
         # Explicit image and OCR calls never share a process or retained
         # buffers with the next operation. No retries, even on a lost reply.
         disposable = tool == "screenshot"
+        native = tool in {NATIVE_TOOL, NATIVE_WINDOWS}
         try:
-            session = await self._session(tool in {NATIVE_TOOL, NATIVE_WINDOWS}, disposable=disposable)
+            session = await self._session(native, disposable=disposable)
         except DispatchUncertain:
             raise
         except Exception:
@@ -315,8 +352,7 @@ class DesktopClient:
                 raise UpstreamError("Desktop service unavailable.")
             with anyio.fail_after(_CALL_TIMEOUT):
                 self._dispatch_count += 1
-                req = await session.send("tools/call", {"name": tool, "arguments": params})
-                return await session.reply(req, tool_reply=True)
+                return await session.call_tool(tool, params, native=native)
         except _RemoteError:
             raise UpstreamError("Desktop request failed.") from None
         except Exception:

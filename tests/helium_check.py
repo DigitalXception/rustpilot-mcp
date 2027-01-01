@@ -127,16 +127,37 @@ def check_helium(client):
             if browser.poll() is not None:
                 raise AssertionError('Helium exited during probe')
         finally:
-            if browser.poll() is None:
-                subprocess.run([ps, '-NoProfile', '-Command',
-                                f'(Get-Process -Id {browser.pid}).CloseMainWindow()'],
-                               capture_output=True, timeout=10)
-                try:
-                    browser.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    browser.kill()
-                    browser.wait(timeout=5)
-            time.sleep(.5)  # Allow browser helpers to release the disposable profile.
+            try:
+                _stop_helium(browser, ps)
+            finally:
+                time.sleep(.5)  # Allow browser helpers to release the disposable profile.
+
+
+def _stop_helium(browser, ps):
+    """Close only the disposable profile's retained process; fail on fallback."""
+    if browser.poll() is not None:
+        return
+    try:
+        subprocess.run([ps, '-NoProfile', '-Command',
+                        f'(Get-Process -Id {browser.pid}).CloseMainWindow()'],
+                       capture_output=True, timeout=10, check=False)
+        browser.wait(timeout=8)
+    except (OSError, subprocess.TimeoutExpired):
+        if browser.poll() is not None:
+            return
+        from stage2_receipts import record
+
+        try:
+            # Persist the attempted fallback even if the kill/wait fails. Never
+            # include a PID, command, profile path, window data or native error.
+            record('fixture_forced_cleanup', fixture_role='helium')
+        finally:
+            try:
+                browser.kill()  # Popen's retained Windows process handle
+                browser.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                raise AssertionError('Owned Helium fixture forced cleanup did not complete') from None
+        raise AssertionError('Owned Helium fixture required forced cleanup') from None
 
 
 def _read_controls(client, pid):

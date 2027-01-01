@@ -19,6 +19,7 @@ import time
 from traceback import walk_tb
 import unittest
 
+from stage2_owned_job import JobAudit, owned_job
 from test_stage1_desktop_touch import (ROOT, SCRATCH_BUTTON, SCRATCH_LABEL, SYSTEM32, WM_CLOSE, WM_GETTEXT,
                                        user32, window_pid)
 
@@ -47,19 +48,28 @@ def require(condition, diagnostic):
         raise AuditFailure(diagnostic) from None
 
 
-def safe_test_error(err):
-    exc = err[1]
-    if type(exc) is AuditFailure:
-        # Keep the fixed message, not a chained exception or its traceback.
-        return AuditFailure, AuditFailure(str(exc)), None
-    locations = []
+_VERDICT_FILES = {ROOT / 'tests' / name: name for name in (
+    'test_stage2_aggregator.py', 'test_stage2_gate.py', 'stage2_live_gate.py', 'stage2_live_support.py',
+    'stage2_receipts.py', 'test_stage2_boundary.py', 'test_stage1_desktop_touch.py',
+    'stage2_legacy_owner.py', 'stage2_dispatch_capture.py', 'stage2_owned_job.py', 'helium_check.py',
+)}
+_VERDICT_FILES[ROOT / 'src/rustpilot_mcp/store.py'] = 'store.py'
+
+
+def failure_site(err):
+    site = 'unverified'
     for frame, line in walk_tb(err[2]):
-        filename = Path(frame.f_code.co_filename).name
-        if filename in {'test_stage2_aggregator.py', 'stage2_live_support.py', 'stage2_receipts.py',
-                        'test_stage2_boundary.py', 'test_stage1_desktop_touch.py', 'store.py'}:
-            locations.append(f'{filename}:{line}')
-    at = ' at ' + ' → '.join(locations) if locations else ''
-    return AuditFailure, AuditFailure('Unexpected harness error' + at + '; details suppressed'), None
+        code = frame.f_code
+        name = _VERDICT_FILES.get(Path(code.co_filename))
+        if name and code.co_name not in {'require', '_require'}:
+            site = f'{name}:{line}'
+    return site
+
+
+def safe_test_error(err):
+    # Never stringify even AuditFailure: callers can compose its message.
+    site = failure_site(err)
+    return AuditFailure, AuditFailure(f'Harness failure at {site}; details suppressed'), None
 
 
 def http_partial_bytes(error):
@@ -424,7 +434,8 @@ class WireMeter:
 class Stdio:
     """One real FastMCP process, varied in-flight IDs, no subprocess stream logging."""
 
-    def __init__(self, data_path, meter, *, command=None, env=None):
+    def __init__(self, data_path, meter, *, command=None, env=None, audit=None):
+        self.audit = audit
         self.requests = self.order = 0
         self.inflight = {}
         self.marks = Queue()
@@ -434,7 +445,7 @@ class Stdio:
         self.private_path_bytes = ()
         self.cleanup_exhausted = Event()
         self.closed = False
-        self.proc = subprocess.Popen(command or [sys.executable, '-m', 'rustpilot_mcp.server'], cwd=ROOT,
+        self.proc = (audit.spawn if audit is not None else subprocess.Popen)(command or [sys.executable, '-m', 'rustpilot_mcp.server'], cwd=ROOT,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, env=env or child_env(data_path),
                                      creationflags=subprocess.CREATE_NO_WINDOW)
@@ -479,6 +490,10 @@ class Stdio:
                                          for codec in ('utf-8', 'utf-16-le', 'utf-16-be'))
 
     def send_many(self, calls):
+        from stage2_receipts import exchange
+
+        self._assertion_route = None
+        self._assertion_candidate = None
         ids, lines, operations = [], [], {}
         for method, params in calls:
             frame = {'jsonrpc': '2.0', 'method': method, 'params': params}
@@ -488,17 +503,28 @@ class Stdio:
                 frame['id'] = self.requests
                 # The labels come from this harness, never the returned JSON.
                 operation = params['name'] if method == 'tools/call' else None
-                operations[self.requests] = (operation, self.meter.correlation())
+                correlation = self.meter.correlation()
+                operations[self.requests] = (operation, correlation, method, self.meter._request_labels)
+                if not self.meter.inert:
+                    exchange(self.meter.label, self.meter._request_labels, method, operation)
             lines.append(json.dumps(frame, separators=(',', ':')).encode() + b'\n')
         data = b''.join(lines)
         started = time.perf_counter()
         self.proc.stdin.write(data)
         self.proc.stdin.flush()
-        self.inflight.update({i: (name, label, started) for i, (name, label) in operations.items()})
+        if len(ids) == 1 and not self.inflight:
+            self._assertion_candidate = ids[0]
+        self.inflight.update({i: (*metadata, started) for i, metadata in operations.items()})
         return ids
 
     def receive(self, ids):
+        from stage2_receipts import exchange
+
+        self._assertion_route = None
         pending, replies = set(ids), {}
+        candidate, self._assertion_candidate = getattr(self, '_assertion_candidate', None), None
+        unambiguous = candidate is not None and len(ids) == len(self.inflight) == 1 and candidate in pending
+        route = None
         deadline = time.monotonic() + 55
         while pending:
             try:
@@ -531,13 +557,22 @@ class Stdio:
                 ident = frame['id']
                 require(type(ident) is int and ident in pending and ('result' in frame) != ('error' in frame),
                         'Invalid or unexpected MCP response ID')
-                operation, correlation, started = self.inflight.pop(ident)
+                operation, correlation, method, ordinal, started = self.inflight.pop(ident)
             finally:
                 self.meter.flag_bytes(size, correlation)
             self.meter.response(line, frame, operation, arrived - started, correlation=correlation, accounted=True)
+            if not self.meter.inert:
+                result = frame.get('result')
+                outcome = ('rpc-error' if 'error' in frame else
+                           'tool-error' if isinstance(result, dict) and result.get('isError') is True else 'result')
+                route = exchange(self.meter.label, ordinal, method, operation, outcome=outcome)
+                if getattr(self, 'audit', None) is not None and method in ('tools/call', 'tools/list'):
+                    self.audit.observe(ident, self.meter.label, correlation, operation or method, outcome)
             self.order += 1
             replies[ident] = (frame, self.order, correlation)
             pending.remove(ident)
+        if unambiguous:
+            self._assertion_route = route
         return replies
 
     def request(self, method, params):
@@ -547,6 +582,14 @@ class Stdio:
         ident, = self.send_many([(method, params)])
         frame, _, correlation = self.receive([ident])[ident]
         return frame, correlation
+
+    def assert_observed(self, result, correlation):
+        from stage2_receipts import RECEIPT_ENV, assertion
+
+        if not self.meter.inert and os.environ.get(RECEIPT_ENV):
+            route = getattr(self, '_assertion_route', None)
+            self._assertion_route = None
+            assertion(self.meter.label, correlation, result, route)
 
     def initialize(self):
         info = self.request('initialize', {'protocolVersion': '2025-11-25', 'capabilities': {},
@@ -875,18 +918,23 @@ def notepad_pids():
                                               result.stdout, flags=re.M | re.I)}
 
 
-def edit_value(editor, wanted=None):
-    """Read/clear only the owned child control, without using UIA or clipboard."""
+def edit_matches(editor, expected, *, clear=False):
+    """Compare the owned editor in memory, never materializing its full text as a Python value."""
     buf = ctypes.create_unicode_buffer(128)
     length = ctypes.c_size_t()
     api = user32()
-    if wanted == '':
-        for message, data in ((0x000C, ctypes.cast(buf, ctypes.c_void_p)),
-                              (0x00CD, None), (0x00B9, None)):  # SETTEXT, EMPTYUNDOBUFFER, SETMODIFY
-            api.SendMessageTimeoutW(editor, message, 0, data, 0x0002, 1000, ctypes.byref(length))
-    require(api.SendMessageTimeoutW(editor, WM_GETTEXT, len(buf), buf, 0x0002, 1000, ctypes.byref(length)),
-            'Notepad editor did not respond to scoped WM_GETTEXT')
-    return buf.value
+    try:
+        if clear:
+            for message, data in ((0x000C, ctypes.cast(buf, ctypes.c_void_p)),
+                                  (0x00CD, None), (0x00B9, None)):  # SETTEXT, EMPTYUNDOBUFFER, SETMODIFY
+                require(api.SendMessageTimeoutW(editor, message, 0, data, 0x0002, 1000, ctypes.byref(length)),
+                        'Owned editor cleanup message failed')
+        require(api.SendMessageTimeoutW(editor, WM_GETTEXT, len(buf), buf, 0x0002, 1000, ctypes.byref(length)),
+                'Notepad editor did not respond to scoped WM_GETTEXT')
+        return (len(expected) < len(buf) - 1 and length.value == len(expected)
+                and all(buf[i] == value for i, value in enumerate(expected)) and buf[length.value] == '\0')
+    finally:
+        ctypes.memset(ctypes.addressof(buf), 0, ctypes.sizeof(buf))
 
 
 def notepad_has_focus(hwnd, editor):
@@ -943,63 +991,56 @@ def notepad(directory):
     doc = directory / (directory.name + '.txt')
     doc.touch(exist_ok=False)
     api = user32()
-    proc = subprocess.Popen([str(SYSTEM32 / 'notepad.exe'), str(doc)], cwd=directory,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    hwnd = editor = owner = None
+    audit = JobAudit(grace=5)
     try:
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            # Only match the unique new filename; do not enumerate window titles.
-            hwnd = (api.FindWindowW('Notepad', doc.name + ' - Notepad')
-                    or api.FindWindowW('Notepad', doc.stem + ' - Notepad'))
-            if hwnd:
-                candidate = window_pid(hwnd)
-                require(candidate in notepad_pids(), 'New Notepad window failed process identity check')
-                owner = candidate
-                break
-            time.sleep(.05)
-        require(owner, 'Did not find an isolated Notepad window for the test file')
-        callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        api.EnumChildWindows.argtypes = (wintypes.HWND, callback_type, wintypes.LPARAM)
-        api.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
-        editors = []
+        with owned_job([str(SYSTEM32 / 'notepad.exe'), str(doc)], audit=audit, cwd=directory,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
+            hwnd = editor = owner = None
+            wiped = False
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    # Only match the unique new filename; do not enumerate window titles.
+                    hwnd = (api.FindWindowW('Notepad', doc.name + ' - Notepad')
+                            or api.FindWindowW('Notepad', doc.stem + ' - Notepad'))
+                    if hwnd:
+                        candidate = window_pid(hwnd)
+                        require(audit.owns_live(candidate) and candidate in notepad_pids()
+                                and window_pid(hwnd) == candidate, 'Notepad window is not in the owned fixture job')
+                        owner = candidate
+                        break
+                    time.sleep(.05)
+                require(owner, 'Did not find an isolated Notepad window for the test file')
+                callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+                api.EnumChildWindows.argtypes = (wintypes.HWND, callback_type, wintypes.LPARAM)
+                api.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+                editors = []
 
-        @callback_type
-        def visit(child, _):
-            name = ctypes.create_unicode_buffer(128)
-            api.GetClassNameW(child, name, len(name))
-            if window_pid(child) == owner and name.value.casefold() in ('edit', 'richeditd2dpt'):
-                editors.append(child)
-            return True
+                @callback_type
+                def visit(child, _):
+                    name = ctypes.create_unicode_buffer(128)
+                    api.GetClassNameW(child, name, len(name))
+                    if window_pid(child) == owner and name.value.casefold() in ('edit', 'richeditd2dpt'):
+                        editors.append(child)
+                    return True
 
-        api.EnumChildWindows(hwnd, visit, 0)
-        require(len(editors) == 1, 'Isolated Notepad does not have one unambiguous native editor')
-        editor = editors[0]
-        require(edit_value(editor) == '', 'Isolated Notepad file was not initially blank')
-        yield hwnd, editor, owner
+                api.EnumChildWindows(hwnd, visit, 0)
+                require(len(editors) == 1, 'Isolated Notepad does not have one unambiguous native editor')
+                editor = editors[0]
+                require(edit_matches(editor, ''), 'Isolated Notepad file was not initially blank')
+                yield hwnd, editor, owner
+            finally:
+                if owner and audit.owns_live(owner) and window_pid(hwnd) == owner:
+                    try:
+                        if editor and api.IsChild(hwnd, editor) and window_pid(editor) == owner:
+                            if not edit_matches(editor, ''):
+                                undo = ctypes.c_size_t()
+                                api.SendMessageTimeoutW(editor, 0x0304, 0, None, 0x0002, 1000, ctypes.byref(undo))
+                            wiped = edit_matches(editor, '', clear=True)
+                    finally:
+                        api.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        require(wiped, 'Owned Notepad editor wipe unverified')
+        require(audit.summary.get('forced_cleanup') is False and audit.summary.get('owned_alive') == 0
+                and audit.summary.get('owned_windows') == 0, 'Owned Notepad fixture did not close cleanly')
     finally:
-        try:
-            if owner and window_pid(hwnd) == owner:
-                try:
-                    if editor and api.IsChild(hwnd, editor) and window_pid(editor) == owner:
-                        if edit_value(editor):
-                            undo = ctypes.c_size_t()
-                            api.SendMessageTimeoutW(editor, 0x0304, 0, None, 0x0002, 1000, ctypes.byref(undo))
-                        require(edit_value(editor, '') == '', 'Could not clear the owned Notepad editor')
-                finally:
-                    api.PostMessageW(hwnd, WM_CLOSE, 0, 0)
-            deadline = time.monotonic() + 5
-            while notepad_pids() and time.monotonic() < deadline:
-                time.sleep(.08)
-            require(not notepad_pids(), 'Notepad was not cleanly closed')
-        finally:
-            # A redirected modern Notepad may have a different PID. Only stop
-            # that process if it still owns the unique window claimed above.
-            if owner and owner != proc.pid and window_pid(hwnd) == owner:
-                subprocess.run([str(SYSTEM32 / 'taskkill.exe'), '/PID', str(owner), '/T', '/F'],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
-                               creationflags=subprocess.CREATE_NO_WINDOW)
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait(timeout=5)
-            doc.unlink(missing_ok=True)
+        doc.unlink(missing_ok=True)

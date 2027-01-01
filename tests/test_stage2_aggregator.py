@@ -19,7 +19,7 @@ import unittest
 import zlib
 from uuid import uuid4
 
-from stage2_owned_job import owned_job
+from stage2_owned_job import JobAudit, owned_job
 
 from stage2_receipts import RECEIPT_ENV, UNVERIFIED, event_window, listeners, record
 from stage2_live_support import (
@@ -27,7 +27,7 @@ from stage2_live_support import (
     SHORT_TERMINAL, STAGE1_PARTIAL_PREFIX, Stdio, WireMeter, assert_batch, assert_no_images, assert_observation,
     assert_os_clipboard_receipt,
     assert_second_process_rejected, child_env,
-    clipboard_empty, clipboard_history_flags, contended_replacement_format, edit_value,
+    clipboard_empty, clipboard_history_flags, contended_replacement_format, edit_matches,
     focus_notepad_editor, hold_clipboard,
     notepad, notepad_has_focus, objects, pin_test_file, require, safe_test_error, scratch_title,
     stage_oversized_clipboard, threaded_clipboard_hold, tool, walk,
@@ -250,10 +250,17 @@ class MeteredResult:
         self.passed = True
 
     def addError(self, test, err):
-        self.result.addError(test, safe_test_error(err))
+        self.result.addError(test, err if getattr(self.result, 'captures_failure_site', False) else safe_test_error(err))
 
     def addFailure(self, test, err):
-        self.result.addFailure(test, safe_test_error(err))
+        self.result.addFailure(test, err if getattr(self.result, 'captures_failure_site', False) else safe_test_error(err))
+
+    def addSubTest(self, test, subtest, err):
+        if err is None or getattr(self.result, 'captures_failure_site', False):
+            self.result.addSubTest(test, subtest, err)
+        else:
+            report = self.result.addFailure if issubclass(err[0], test.failureException) else self.result.addError
+            report(test, safe_test_error(err))
 
 
 @unittest.skipUnless(os.environ.get('RUSTPILOT_STAGE2_LIVE') == '1', 'Set RUSTPILOT_STAGE2_LIVE=1 for the Windows live gate')
@@ -314,7 +321,7 @@ class Live(unittest.TestCase):
         command = self.aggregator_command()
         if self.meter.label == 'T10':
             command = [sys.executable, str(ROOT / 'tests/stage2_gate_driver.py')]
-        self.mcp = Stdio(self.path, self.meter, command=command)
+        self.mcp = Stdio(self.path, self.meter, command=command, audit=self.new_dispatch_capture())
         self.addCleanup(self.check_stage2_cache)
         self.addCleanup(self.cleanup_session)
         self.mcp.initialize()
@@ -326,6 +333,15 @@ class Live(unittest.TestCase):
         if self.meter.label == 'T9':
             self.clipboard()
             self.setup_done = time.perf_counter()
+
+    def new_dispatch_capture(self):
+        if not os.environ.get(RECEIPT_ENV):
+            return None
+        from stage2_dispatch_capture import Capture
+
+        capture = Capture()
+        self.addCleanup(capture.close)
+        return capture
 
     def aggregator_command(self):
         return None
@@ -371,27 +387,38 @@ class Live(unittest.TestCase):
         require(self.read_clipboard() == value, 'Dummy clipboard write was not delivered')
 
     def call(self, tool_name, /, **args):
-        frame = self.mcp.request(*tool(tool_name, **args))
+        return self.call_with_correlation(tool_name, **args)[0]
+
+    def call_with_correlation(self, tool_name, /, **args):
+        frame, correlation = self.mcp.request_with_correlation(*tool(tool_name, **args))
         assert_no_images(frame)
-        return payload(frame)
+        return payload(frame), correlation
 
     def vault_ok(self, tool_name, **args):
-        result = self.call(tool_name, **args)
+        return self.vault_ok_with_correlation(tool_name, **args)[0]
+
+    def vault_ok_with_correlation(self, tool_name, **args):
+        result, correlation = self.call_with_correlation(tool_name, **args)
         require(result.get('ok') is True, f'{tool_name} did not report success')
-        return result
+        return result, correlation
 
     def capture(self, name, value):
+        return self.capture_with_correlation(name, value)[0]
+
+    def capture_with_correlation(self, name, value):
         self.stage_clipboard(value)
-        result = self.vault_ok('vault_capture_from_clipboard', name=name, service='audit', clear_clipboard=True)
+        result, correlation = self.vault_ok_with_correlation(
+            'vault_capture_from_clipboard', name=name, service='audit', clear_clipboard=True)
         self.assert_clipboard_empty()  # No polling: the tool must wipe before reporting success.
         require(result.get('length') == len(value), 'Capture returned incorrect length metadata')
-        return result
+        return result, correlation
 
     def export(self, name, variable, expected):
         path = self.directory / '.env'
         require(not path.exists(), 'Expected a fresh temporary env file')
         self.addCleanup(path.unlink, missing_ok=True)
-        self.vault_ok('vault_write_env', name=name, env_path=str(path), var_name=variable)
+        _, correlation = self.vault_ok_with_correlation('vault_write_env', name=name, env_path=str(path),
+                                                        var_name=variable)
         require(path.exists() and regular_file(path), 'Expected a regular temporary env file')
         line = path.read_text(encoding='utf-8-sig').splitlines()
         require(len(line) == 1 and line[0].partition('=')[0] == variable,
@@ -402,13 +429,20 @@ class Live(unittest.TestCase):
         require(value == expected, 'Temporary env file did not contain the exact stored canary')
         path.unlink()
         require(not path.exists(), 'Temporary env file remained after deletion')
+        self.mcp.assert_observed('export-verified-and-unlinked', correlation)
         return value
 
     def test_T08_discovery(self):
         names = []
         params = {}
         for _ in range(16):
-            frame = self.mcp.request('tools/list', params)
+            frame, correlation = self.mcp.request_with_correlation('tools/list', params)
+            if self.mcp.audit is not None:
+                from rustpilot_mcp.dispatch_audit import Outcome, Route
+
+                require(self.mcp.audit.matches.get(('T8', correlation)) ==
+                        (Outcome.COMPLETE, ((Route.CONTROL, 'tools/list', Outcome.ACK),)),
+                        'Discovery did not reach the local aggregator handler')
             data = frame.get('result', {})
             require(isinstance(data.get('tools'), list), 'Invalid discovery reply')
             for item in data['tools']:
@@ -421,14 +455,16 @@ class Live(unittest.TestCase):
             raise AuditFailure('Discovery pagination did not finish')
         require(len(names) == 14 and set(names) == TOOL_CONTRACT.keys(), 'Discovery manifest is not the exact 14 allowed tools')
         require(self.meter.received < 32000, 'Initialization plus discovery exceeded the 32000-byte limit')
+        self.mcp.assert_observed('public-manifest-and-budget', correlation)
         print(f'T8 byte reduction vs Stage 1 (210883 B): {1 - self.meter.received / 210883:.2%}', flush=True)
 
     def test_T09_capture_file_copy_delete(self):
         name = 'TEST_CANARY'
-        result = self.capture(name, CANARY)
+        result, correlation = self.capture_with_correlation(name, CANARY)
         require(result.get('length') == 36 and result.get('last4') == 'CRET', 'Capture returned incorrect canary metadata')
         require(self.path.exists() and regular_file(self.path) and self.path.stat().st_size > 0,
                 'Capture did not persist state to the isolated disk file')
+        self.mcp.assert_observed('captured-and-persisted', correlation)
 
         def listed(data):
             require(data.get('ok') is True and isinstance(data.get('entries'), list), 'Vault list did not succeed')
@@ -448,10 +484,12 @@ class Live(unittest.TestCase):
         persisted = self.path.read_bytes()
         self.stage_clipboard(CAPTURE_FAILURE_SECRET)
         with pin_test_file(self.path):
-            failure = self.mcp.request(*tool('vault_capture_from_clipboard', name='TEST_FAILED_CAPTURE',
-                                             service='audit', clear_clipboard=True))
+            failure, locked_capture = self.mcp.request_with_correlation(
+                *tool('vault_capture_from_clipboard', name='TEST_FAILED_CAPTURE',
+                      service='audit', clear_clipboard=True))
         assert_fixed_failure(failure, 'locked capture state file')
         self.assert_clipboard_empty('Failed capture left its canary on the clipboard')
+        self.mcp.assert_observed('locked-capture-cleared', locked_capture)
         require(self.path.read_bytes() == persisted and set(listed(self.vault_ok('vault_list'))) == {name},
                 'Failed capture changed the previously stored state')
         empty_capture = self.mcp.request(*tool('vault_capture_from_clipboard', name='TEST_EMPTY_CAPTURE'))
@@ -510,13 +548,14 @@ class Live(unittest.TestCase):
                 and not any('Qz' in text for text in walk([short, short_entries]) if isinstance(text, str)),
                 'Short secrets must be fully masked in capture and list metadata')
 
-        self.vault_ok('vault_copy_to_clipboard', name=name, auto_clear_seconds=2)
+        _, correlation = self.vault_ok_with_correlation('vault_copy_to_clipboard', name=name, auto_clear_seconds=2)
         require(self.read_clipboard() == CANARY, 'Vault copy did not deliver the stored canary')
         clipboard_history_flags()
         limit = time.monotonic() + 4
         while not clipboard_empty() and time.monotonic() < limit:
             time.sleep(.05)
         self.assert_clipboard_empty('Vault copy auto-clear did not empty the clipboard by its deadline')
+        self.mcp.assert_observed('copy-and-auto-clear-verified', correlation)
 
         for replace in (False, True):
             self.vault_ok('vault_copy_to_clipboard', name=name, auto_clear_seconds=1)
@@ -544,8 +583,10 @@ class Live(unittest.TestCase):
         self.final_clipboard_cleanup()
         for entry in (name, 'TEST_SHORT'):
             self.vault_ok('vault_delete', name=entry)
-        require(not listed(self.local_vault_call('vault_list')) and not listed(self.vault_ok('vault_list')),
-                'Deleted entries remained in memory or on disk')
+        require(not listed(self.local_vault_call('vault_list')), 'Deleted entries remained on disk')
+        listing, correlation = self.vault_ok_with_correlation('vault_list')
+        require(not listed(listing), 'Deleted entries remained in the MCP listing')
+        self.mcp.assert_observed('deleted-list-empty', correlation)
         self.capture(name, CANARY)
         self.vault_ok('vault_copy_to_clipboard', name=name, auto_clear_seconds=30)
         require(self.read_clipboard() == CANARY, 'Shutdown fixture did not receive its own clipboard write')
@@ -603,7 +644,7 @@ class Live(unittest.TestCase):
     def assert_exhausted_timer_shutdown(self, *, preserve_replacement):
         self.assert_clipboard_empty()
         with tempfile.TemporaryDirectory(prefix='expiry-', dir=self.directory) as directory:
-            client = Stdio(Path(directory) / 'state.json', self.meter)
+            client = Stdio(Path(directory) / 'state.json', self.meter, audit=self.new_dispatch_capture())
             try:
                 client.initialize()
                 name = 'TEST_EXHAUSTED_TIMER'
@@ -684,6 +725,7 @@ class Live(unittest.TestCase):
             self.assert_clipboard_empty()
             initial = self.dispatch_count(active=False)
             require(initial == 2, 'Exit replayed a racing request')
+            self.require_no_dispatch(denied_label)
             record('live_route', case='T10', correlation=allowed_label, method='tools/call', tool='desktop_batch',
                    scenario='batch-before-blind-entry', mode='text', target='owned-scratch',
                    transport='aggregator-stdio', backend='rust-uia', verified_leg='screenshot', fresh=True,
@@ -741,6 +783,7 @@ class Live(unittest.TestCase):
             require(payload(replies[ids[-1]][0]).get('active') is True, 'Concurrent enter lost the lock')
             require(self.dispatch_count(active=True) == calibrated, 'A denied blind-mode request dispatched upstream')
             for correlation, (label, (_, params)) in zip(probe_correlations, probes, strict=True):
+                self.require_no_dispatch(correlation)
                 record('live_route', case='T10', correlation=correlation, method='tools/call', tool=params['name'],
                        scenario=label, transport='aggregator-stdio', backend='blocked-dispatch',
                        result='BLIND_MODE_ACTIVE', unchanged_dispatch_count=calibrated)
@@ -777,7 +820,7 @@ class Live(unittest.TestCase):
         # The secret is sourced from an actual vault export, not the MCP request
         # or the command line; the PowerShell completion marker is echo-immune.
         with env_value('RP_S2', value), scratch_console() as (hwnd, _):
-            result = self.call('desktop_terminal', command="$env:RP_S2; 'RP'+'_S2_DONE'",
+            result, correlation = self.call_with_correlation('desktop_terminal', command="$env:RP_S2; 'RP'+'_S2_DONE'",
                                pane_id=str(hwnd), pattern='RP_S2_DONE')
         match = next((item for item in objects(result) if isinstance(item.get('output'), str)
                       and item.get('ok') is True and str(item.get('hwnd')) == str(hwnd)), None)
@@ -788,6 +831,8 @@ class Live(unittest.TestCase):
         require(lines.count('RP_S2_DONE') == 1 and f'[REDACTED:{name}]' in lines[:lines.index('RP_S2_DONE')],
                 'Missing redacted stdout before the exact completion marker')
         self.assert_clipboard_empty()
+        self.require_dispatch(correlation, 'desktop-stdio', 'terminal')
+        self.mcp.assert_observed('terminal-uia-redaction-verified', correlation)
 
     def test_T11_terminal_redaction(self):
         self.clipboard()
@@ -816,10 +861,13 @@ class Live(unittest.TestCase):
         self.assert_clipboard_empty()
         try:
             with scratch() as (hwnd, _, title), scratch_title(hwnd, title, JSON_SECRET):
-                frame = self.mcp.request(*tool('desktop_observe', hwnd=str(hwnd), mode='text'))
+                frame, correlation = self.mcp.request_with_correlation(
+                    *tool('desktop_observe', hwnd=str(hwnd), mode='text'))
                 assert_no_images(frame)
                 assert_observation(payload(frame), hwnd, f'[REDACTED:{name}]')
                 require(frame['result']['content'] == [], 'UIA data was duplicated as MCP text')
+                self.require_dispatch(correlation, 'native-uia-stdio', 'native_uia_observe')
+                self.mcp.assert_observed('fresh-rust-uia-owned-title-redacted', correlation)
         finally:
             require(self.local_vault_call('vault_delete', name).get('ok') is True,
                     'Could not delete the JSON secret after the audit')
@@ -827,7 +875,9 @@ class Live(unittest.TestCase):
 
     def test_T12_paste(self):
         with event_window('T12'):
-            self.check_owned_paste()
+            correlation = self.check_owned_paste()
+        record('t12_verified_completion', case='T12', correlation=correlation,
+               editor='exact-match-then-cleared', clipboard='empty', event26='zero')
 
     def check_owned_paste(self):
         self.clipboard()
@@ -846,15 +896,19 @@ class Live(unittest.TestCase):
                 replacement = 'RP_AUDIT_PASTE_LOCK_DUMMY'
                 self.stage_clipboard(replacement)
                 with hold_clipboard():
-                    failure = self.mcp.request(*tool('vault_paste_into_focused', name='TEST_PASTE_CANARY', press_enter=False))
+                    failure, correlation = self.mcp.request_with_correlation(
+                        *tool('vault_paste_into_focused', name='TEST_PASTE_CANARY', press_enter=False))
                 assert_fixed_failure(failure, 'clipboard-locked paste')
                 require(self.read_clipboard() == replacement, 'Failed paste did not preserve the prior dummy clipboard write')
                 require(window_pid(hwnd) == owner and user32().IsChild(hwnd, editor) and window_pid(editor) == owner
-                        and edit_value(editor) == '', 'Failed paste changed the owned Notepad editor')
+                        and edit_matches(editor, ''), 'Failed paste changed the owned Notepad editor')
+                self.require_paste_dispatch(correlation, allowed=False)
+                self.mcp.assert_observed('clipboard-locked-failure-preserved-editor', correlation)
                 self.final_clipboard_cleanup()
                 require(notepad_has_focus(hwnd, editor) and window_pid(hwnd) == owner and window_pid(editor) == owner,
                         'The owned Notepad editor lost focus before the allowed paste')
-                self.vault_ok('vault_paste_into_focused', name='TEST_PASTE_CANARY', press_enter=False)
+                _, correlation = self.vault_ok_with_correlation(
+                    'vault_paste_into_focused', name='TEST_PASTE_CANARY', press_enter=False)
             except Exception:
                 # Keep the owned target open until the aggregator cannot send delayed input.
                 self.mcp.close()
@@ -862,10 +916,52 @@ class Live(unittest.TestCase):
             self.assert_clipboard_empty()
             require(user32().IsChild(hwnd, editor) and window_pid(editor) == owner,
                     'The owned Notepad editor changed during paste')
-            require(edit_value(editor) == PASTE, 'Independent Notepad read did not match the exact pasted canary')
+            require(edit_matches(editor, PASTE), 'Independent Notepad read did not match the exact pasted canary')
+            self.require_paste_dispatch(correlation, allowed=True)
+            self.mcp.assert_observed('owned-editor-paste-verified', correlation)
         self.call('blind_mode_exit', clear_clipboard=True)
         self.assert_clipboard_empty()
         self.assert_encrypted_files()
+        return correlation
+
+    def require_no_dispatch(self, correlation):
+        if os.environ.get(RECEIPT_ENV):
+            from rustpilot_mcp.dispatch_audit import Outcome
+
+            require(self.mcp.audit.matches.get((self.meter.label, correlation)) == (Outcome.DENIED, ()),
+                    'Blind denial did not match a no-dispatch audit record')
+
+    def require_dispatch(self, correlation, route, operation):
+        if not os.environ.get(RECEIPT_ENV):
+            return
+        from rustpilot_mcp.dispatch_audit import Outcome, Route
+
+        capture = self.mcp.audit
+        match = capture.matches.get((self.meter.label, correlation)) if capture is not None else None
+        legs = tuple(leg for leg in match[1] if leg[0] in (Route.DESKTOP_STDIO, Route.NATIVE_STDIO)) if match else ()
+        # Result redaction may legitimately call DPAPI during a desktop exchange.
+        require(match is not None and match[0] is Outcome.COMPLETE
+                and legs == ((Route(route), operation, Outcome.ACK),),
+                'Missing matching backend acknowledgment for the asserted result')
+
+    def require_paste_dispatch(self, correlation, *, allowed):
+        if not os.environ.get(RECEIPT_ENV):
+            return
+        from rustpilot_mcp.dispatch_audit import Outcome, Route
+
+        capture = self.mcp.audit
+        require(capture is not None and ('T12', correlation) in capture.matches,
+                'Missing matched paste dispatch capture')
+        _, legs = capture.matches['T12', correlation]
+        require(all(leg[0] in (Route.INPUT, Route.DPAPI) for leg in legs),
+                'Paste unexpectedly dispatched to a desktop child')
+        actual = tuple(leg for leg in legs if leg[0] is Route.INPUT)
+        expected = ((Route.INPUT, 'send_input', Outcome.ACK),) if allowed else ()
+        require(actual == expected, 'Paste input dispatch did not match clipboard outcome')
+        if allowed:
+            before_input = legs[:legs.index(expected[0])]
+            require((Route.DPAPI, 'unprotect', Outcome.ACK) in before_input,
+                    'Missing acknowledged paste DPAPI dispatch before input')
 
     def test_T13_proxy_observe_batch(self):
         with scratch() as (hwnd, _, title):
@@ -932,6 +1028,8 @@ class Live(unittest.TestCase):
             script = ('import sys, unittest\n'
                       'sys.path.insert(0, "tests")\n'
                       'from stage2_live_support import run_stage1\n'
+                      'import test_stage1_desktop_touch as stage1\n'
+                      'stage1.t14_listener_pid = int(sys.stdin.buffer.readline(32))\n'
                       'run_stage1(unittest.defaultTestLoader.loadTestsFromName("test_stage1_desktop_touch.Live"), stream=True)\n')
             env['RUSTPILOT_STAGE1_LIVE'] = '1'
             if RECEIPT_ENV in os.environ:
@@ -942,14 +1040,24 @@ class Live(unittest.TestCase):
                       '-File', 'scripts/start_desktop_touch.ps1', '-Stage1LabOnly', '-Exclusive', '-Action']
             # Own Start before it or its detached worker can run, and keep the
             # Job live through regression. Closing it also covers partial start.
+            from stage2_legacy_owner import LegacyOwner
+            from stage2_receipts import tcp_rows
+
+            lab = JobAudit()
             try:
                 with owned_job([*runner, 'Start'], cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL) as start:
+                               stderr=subprocess.DEVNULL, lifetime_audit=lab) as start:
                     require(start.wait(timeout=15) == 0, 'Stage 1 lab runner did not start')
+                    owner = LegacyOwner(lab, start.pid, ROOT, POWERSHELL, env)
+                    pid = owner.verify(tcp_rows())
                     self.assert_lab_loopback('start')
-                    regression = self.local_check([sys.executable, '-u', '-B', '-c', script], env, 60, stage1_stream=True)
+                    regression = self.local_check([sys.executable, '-u', '-B', '-c', script], env, 60,
+                                                  stage1_stream=True, private_input=f'{pid}\n'.encode('ascii'))
+                    owner.verify(tcp_rows())
                     self.assert_lab_loopback('end')
                     require(regression == 0, 'Full live Stage 1 regression did not pass seven tests with zero skips')
+                    record('t14_listener_identity', role='owned-pinned-release-listener',
+                           proof='same-lab-job-retained-launch-chain-before-and-after')
             finally:
                 failing = sys.exc_info()[0] is not None
                 try:
@@ -995,10 +1103,10 @@ class Live(unittest.TestCase):
             yield child_env(Path(value) / 'state.json')
         require(not Path(value).exists(), 'Stage 1 temporary directory was not removed')
 
-    def local_check(self, command, env, timeout, *, stage1=False, stage1_stream=False):
+    def local_check(self, command, env, timeout, *, stage1=False, stage1_stream=False, private_input=None):
         observations_persisted = bool(env.get(RECEIPT_ENV))
         try:
-            result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, timeout=timeout,
+            result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, timeout=timeout, input=private_input,
                                     creationflags=subprocess.CREATE_NO_WINDOW)
         except subprocess.TimeoutExpired as error:
             if not stage1_stream:

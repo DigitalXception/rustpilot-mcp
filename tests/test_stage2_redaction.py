@@ -101,6 +101,183 @@ class Redaction(unittest.TestCase):
         self.assertFalse(any(str(ident) in sink.getvalue() for sink in sinks for ident in identifiers),
                          'An identifier reached an evidence sink')
 
+    def test_live_stdio_receipts_correlate_only_allowlisted_requests_and_matched_replies(self):
+        with memory_sinks() as sinks:
+            client = transport('T12')
+            client.meter.inert = False  # Exercise live labels on in-memory pipes only.
+            ids = client.send_many([tool('vault_paste_into_focused', name='private-request'),
+                                    tool('private-unlisted-tool')])
+            client.replies.put((rpc_line(ids[1], payload={'fixture': 'private-response'}), 10.0))
+            client.replies.put((rpc_line(ids[0], payload={'isError': True}), 10.0))
+            client.receive(ids)
+            with self.assertRaises(AuditFailure):
+                client.assert_observed('clipboard-locked-failure-preserved-editor', 'T12-stdio-request-01')
+            entries = rows(sinks[0])
+            self.assertEqual([row['kind'] for row in entries], ['live_request_attempt', 'live_route'])
+            self.assertEqual({row['correlation'] for row in entries}, {'T12-stdio-request-01'})
+            self.assertEqual(entries[1]['transport'], 'aggregator-stdio')
+            self.assertEqual(entries[1]['result'], 'tool-error')
+            self.assertNotIn('backend', entries[1])
+            self.assert_absent(sinks, 'private-request', 'private-unlisted-tool', 'private-response', *ids)
+
+    def test_nested_http_receipt_requires_matched_response(self):
+        client = Client()
+        client.receipt_case = 'T14 T2'
+        client.sequence = RPC_FIXTURE
+        response = Mock(status=200)
+        response.headers.get_content_type.return_value = 'application/json'
+        with memory_sinks() as sinks, patch('http.client.HTTPConnection') as connection:
+            connection.return_value.getresponse.return_value = nullcontext(response)
+            response.read.return_value = rpc_line(RPC_FIXTURE + 1, payload={'fixture': 'private-http'})
+            _, correlation = client.request_with_correlation(*tool('screenshot', hwnd='private-target', detail='text'))
+            client.assert_observed('owned-uia-text-verified', correlation)
+            response.read.return_value = rpc_line(RPC_FIXTURE + 99)
+            with self.assertRaises(RuntimeError):
+                client.request(*tool('screenshot'))
+            with self.assertRaises(AuditFailure):
+                client.assert_observed('owned-uia-text-verified', 'T14 T2 request=2')
+            all_entries = rows(sinks[0])
+            backend = [row for row in all_entries if row['kind'] == 'backend_dispatch']
+            self.assertEqual([row['outcome'] for row in backend],
+                             ['attempt', 'sent', 'ack', 'complete', 'attempt', 'sent', 'reply-failed', 'complete'])
+            self.assertEqual({row['route'] for row in backend}, {'legacy-lab-http-client', 'none'})
+            entries = [row for row in all_entries if row['kind'] != 'backend_dispatch']
+            self.assertEqual([row['kind'] for row in entries],
+                             ['live_request_attempt', 'live_route', 'live_assertion', 'live_request_attempt'])
+            self.assertEqual([row['correlation'] for row in entries],
+                             ['T14 T2 request=1'] * 3 + ['T14 T2 request=2'])
+            self.assertTrue(all(row['transport'] == 'loopback-http' for row in entries if row['kind'] != 'live_assertion'))
+            self.assert_absent(sinks, 'private-http', 'private-target', RPC_FIXTURE + 1, RPC_FIXTURE + 99)
+
+    def test_stdio_assertion_requires_current_matching_route_and_consumes_it(self):
+        paste = 'owned-editor-paste-verified'
+        with memory_sinks() as sinks:
+            client = transport('T12')
+            client.meter.inert = False
+
+            def single(name):
+                client.replies.put((rpc_line(client.requests + 1), 10.0))
+                return client.request_with_correlation(*tool(name))[1]
+
+            stale = single('vault_paste_into_focused')
+            single('vault_paste_into_focused')
+            with self.assertRaises(AuditFailure):
+                client.assert_observed(paste, stale)
+            wrong = single('blind_mode_status')
+            with self.assertRaises(AuditFailure):
+                client.assert_observed(paste, wrong)
+            current = single('vault_paste_into_focused')
+            client.assert_observed(paste, current)
+            with self.assertRaises(AuditFailure):
+                client.assert_observed(paste, current)
+            self.assertEqual([row['correlation'] for row in rows(sinks[0]) if row['kind'] == 'live_assertion'],
+                             [current])
+
+    def test_failed_sends_emit_only_attempts_and_invalidate_prior_route(self):
+        with memory_sinks() as sinks, patch('http.client.HTTPConnection') as connect:
+            stdio = transport('T12')
+            stdio.meter.inert = False
+            stdio.replies.put((rpc_line(stdio.requests + 1), 10.0))
+            _, prior = stdio.request_with_correlation(*tool('vault_paste_into_focused'))
+            stdio.proc.stdin = Mock()
+            stdio.proc.stdin.flush.side_effect = BrokenPipeError('private-pipe')
+            with self.assertRaises(BrokenPipeError):
+                stdio.request_with_correlation(*tool('vault_paste_into_focused'))
+            with self.assertRaises(AuditFailure):
+                stdio.assert_observed('owned-editor-paste-verified', prior)
+            self.assertFalse(stdio.inflight)
+
+            http = Client()
+            http.receipt_case = 'T14 T2'
+            connect.return_value.request.side_effect = OSError('private-http-send')
+            with self.assertRaises(OSError):
+                http.request_with_correlation(*tool('screenshot', detail='text'))
+            with self.assertRaises(AuditFailure):
+                http.assert_observed('owned-uia-text-verified', 'T14 T2 request=1')
+            entries = rows(sinks[0])
+            self.assertEqual([row['kind'] for row in entries[:4]],
+                             ['live_request_attempt', 'live_route', 'live_request_attempt', 'live_request_attempt'])
+            self.assertEqual([row['outcome'] for row in entries[4:]], ['attempt', 'send-failed', 'complete'])
+            self.assert_absent(sinks, 'private-pipe', 'private-http-send')
+
+    def test_http_assertions_reject_wrong_screenshot_tier(self):
+        with memory_sinks() as sinks, patch('http.client.HTTPConnection') as connect:
+            client = Client()
+            client.receipt_case = 'T14 T6'
+            response = Mock(status=200)
+            response.headers.get_content_type.return_value = 'application/json'
+            connect.return_value.getresponse.return_value = nullcontext(response)
+            response.read.return_value = rpc_line(1)
+            _, correlation = client.request_with_correlation(*tool('screenshot', detail='image'))
+            with self.assertRaises(AuditFailure):
+                client.assert_observed('owned-uia-text-verified', correlation)
+            entries = rows(sinks[0])
+            self.assertEqual([row['kind'] for row in entries[:2]], ['live_request_attempt', 'live_route'])
+            self.assertEqual([row['outcome'] for row in entries[2:]], ['attempt', 'sent', 'ack', 'complete'])
+
+    def test_t12_matches_paste_dispatch_to_the_response_and_rejects_absence_or_blocked_input(self):
+        from rustpilot_mcp.dispatch_audit import Outcome, Route
+
+        with memory_sinks():
+            case = aggregator.Live('test_T12_paste')
+            case.mcp = transport('T12')
+            case.mcp.meter.inert = False
+            matches = {}
+
+            def observe(ident, label, correlation, operation, outcome):
+                self.assertEqual((ident, label, operation),
+                                 (RPC_FIXTURE + 1, 'T12', 'vault_paste_into_focused'))
+                self.assertEqual(outcome, 'result')
+                matches[label, correlation] = (Outcome.COMPLETE, (
+                    (Route.DPAPI, 'unprotect', Outcome.ACK), (Route.INPUT, 'send_input', Outcome.ACK)))
+
+            case.mcp.audit = SimpleNamespace(observe=observe, matches=matches)
+            case.mcp.replies.put((rpc_line(RPC_FIXTURE + 1), 10.0))
+            _, label = case.mcp.request_with_correlation(*tool('vault_paste_into_focused'))
+            case.require_paste_dispatch(label, allowed=True)
+            with self.assertRaises(AuditFailure):
+                case.require_paste_dispatch(label, allowed=False)
+            with self.assertRaises(AuditFailure):
+                case.require_paste_dispatch('unmatched', allowed=True)
+            matches['T12', label] = (Outcome.NO_DISPATCH, ())
+            case.require_paste_dispatch(label, allowed=False)
+            with self.assertRaises(AuditFailure):
+                case.require_paste_dispatch(label, allowed=True)
+
+    def test_t14_terminal_reports_listener_internal_hop_as_unverified(self):
+        with memory_sinks() as sinks, patch('http.client.HTTPConnection') as connect:
+            client = Client()
+            client.receipt_case = 'T14 T3'
+            response = Mock(status=200)
+            response.headers.get_content_type.return_value = 'application/json'
+            connect.return_value.getresponse.return_value = nullcontext(response)
+            response.read.return_value = rpc_line(1)
+            _, correlation = client.request_with_correlation(*tool('terminal', input='private-terminal-request'))
+            coverage, = (row for row in rows(sinks[0]) if row['kind'] == 'backend_coverage')
+            self.assertEqual(coverage['listener_internal_dispatch'], 'unverified')
+            self.assertEqual(coverage['correlation'], correlation)
+            self.assert_absent(sinks, 'private-terminal-request')
+
+    def test_native_sample_receipt_is_local_and_requires_successful_probe(self):
+        from test_stage1_desktop_touch import Live
+
+        case = Live('test_T5_helium')
+        case.client = Client()
+        with memory_sinks() as sinks, patch('helium_check.check_helium') as probe:
+            probe.side_effect = AssertionError('private-native-output')
+            with self.assertRaises(AssertionError):
+                case.test_T5_helium()
+            self.assertEqual([row['kind'] for row in rows(sinks[0]) if row['kind'].startswith('live_')],
+                             ['live_request_attempt'])
+            probe.side_effect = None
+            case.test_T5_helium()
+            request, route, assertion = [row for row in rows(sinks[0]) if row['kind'].startswith('live_')][-3:]
+            self.assertEqual(request['correlation'], route['correlation'])
+            self.assertEqual(route['correlation'], assertion['correlation'])
+            self.assertEqual((route['transport'], route['backend'], route['result']),
+                             ('local-subprocess', 'rust-uia', 'PASS_RUST_UIA'))
+            self.assert_absent(sinks, 'private-native-output')
+
     def test_stdio_labels_follow_matching_requests_instead_of_response_order(self):
         for label, kind in (('T10', 't10_wire'), ('T13', 't13_wire')):
             with self.subTest(case=label), memory_sinks() as sinks:
@@ -210,6 +387,7 @@ class Redaction(unittest.TestCase):
                 case.clipboard = case.assert_clipboard_empty = Mock()
                 case.mcp = transport('T10')
                 case.meter = case.mcp.meter
+                case.meter.inert = False
                 for mark in witness:
                     case.mcp.marks.put(b'GATE:' + mark.encode())
                 allowed = {'steps_total': 2, 'steps_completed': 2, 'results': [
@@ -222,6 +400,16 @@ class Redaction(unittest.TestCase):
                 exited = structured({'active': False, 'upstream_dispatch_count': 2})
                 payloads = (structured(allowed), active, inactive, active, denied, status, inactive, exited, {})
                 ids = [RPC_FIXTURE + i for i in range(1, len(payloads) + 1)]
+                from rustpilot_mcp.dispatch_audit import Outcome
+
+                matches = {}
+
+                def observe(ident, label, correlation, operation, outcome):
+                    if ident == ids[4]:
+                        self.assertEqual((operation, outcome), ('desktop_batch', 'tool-error'))
+                        matches[label, correlation] = (Outcome.DENIED, ())
+
+                case.mcp.audit = SimpleNamespace(observe=observe, matches=matches)
                 for i, (ident, payload) in enumerate(zip(ids, payloads, strict=True), 1):
                     case.mcp.replies.put((rpc_line(ident, payload=payload), 10 + i / 100))
                 # The rest of live T10 deliberately stays unexercised; the
@@ -347,7 +535,7 @@ class Redaction(unittest.TestCase):
             result = unittest.TextTestRunner(stream=sinks[2], resultclass=receipts.TimedResult).run(cases)
             self.assertFalse(result.wasSuccessful())
             self.assert_absent(sinks, RPC_FIXTURE)
-            self.assertTrue('Fixed fixture diagnostic' in sinks[2].getvalue())
+            self.assertNotIn('Fixed fixture diagnostic', sinks[2].getvalue())
 
     def test_http_reports_exact_body_bytes_only_after_response_match(self):
         with memory_sinks() as sinks, patch('test_stage2_boundary.http.client.HTTPConnection') as connect:
@@ -714,7 +902,7 @@ class Redaction(unittest.TestCase):
                 def job(*args, **kwargs):
                     nonlocal job_closed
                     try:
-                        yield SimpleNamespace(wait=lambda timeout: 0)
+                        yield SimpleNamespace(wait=lambda timeout: 0, pid=123)
                     finally:
                         job_closed = True
 
@@ -729,8 +917,11 @@ class Redaction(unittest.TestCase):
                       patch.object(case, 'subtests_environment', return_value=nullcontext({})),
                       patch.object(case, 'local_check', side_effect=[0, original]),
                       patch.object(aggregator, 'owned_job', side_effect=job),
+                      patch('stage2_legacy_owner.LegacyOwner') as owner,
+                      patch('stage2_receipts.tcp_rows', return_value=[]),
                       patch.object(aggregator, 'listeners', side_effect=sample),
                       self.assertRaises(subprocess.TimeoutExpired) as failure):
+                    owner.return_value.verify.return_value = 456
                     case.test_T14_regression_and_cleanup()
                 self.assertIs(failure.exception, original)
                 row, = rows(sinks[0])
@@ -898,16 +1089,24 @@ case.local_check([sys.executable, '-B', '-c', sys.argv[1]], os.environ.copy(), 2
                   patch.object(gate.sys, 'platform', 'win32'),
                   patch.object(gate.sys, 'argv', ['fixture', '--live']),
                   patch.object(gate, 'processes', return_value=set()), patch.object(gate, 'phase') as phase,
+                  patch.object(gate, 'observed_revision', return_value=('a' * 40, 'modified')),
                   patch.object(gate, 'clipboard_format_count', return_value=0),
                   patch.object(gate, 'event_window', return_value=nullcontext()),
                   patch.object(subprocess, 'CREATE_NO_WINDOW', 0, create=True),
                   patch.object(receipts.subprocess, 'run', side_effect=[SimpleNamespace(stdout=header),
                                                                        SimpleNamespace(stdout=output)])):
+                def fixture_phase(name, count, env, deadline, ownership, **mode):
+                    # Isolate listener parsing; phase ownership is an independent gate.
+                    ownership[name] = {'owned_alive': 0, 'owned_windows': 0, 'forced_cleanup': False}
+
+                phase.side_effect = fixture_phase
                 outcome = (self.assertRaisesRegex(AuditFailure, 'Live gate teardown unverified')
                            if output == unknown else nullcontext())
                 with outcome:
                     gate.main()
-                teardown = rows(sinks[0])[-1]
+                start, *_, teardown = rows(sinks[0])
+                self.assertEqual((start['kind'], start['revision'], start['tracked_tree']),
+                                 ('gate_start', 'a' * 40, 'modified'))
                 self.assertEqual(teardown['kind'], 'teardown')
                 self.assertEqual((teardown['listener_count'], teardown['listener_addresses']),
                                  ('unverified', 'unverified') if output == unknown else (0, []))

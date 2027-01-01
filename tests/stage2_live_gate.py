@@ -8,8 +8,8 @@ import sys
 import time
 
 from stage2_live_support import AuditFailure, child_env, clipboard_format_count, require, safe_test_error
-from stage2_receipts import RECEIPT_ENV, UNVERIFIED, event_window, listeners, record, utc_now
-from stage2_owned_job import owned_job
+from stage2_receipts import RECEIPT_ENV, UNVERIFIED, event_window, listeners, observed_revision, record, utc_now
+from stage2_owned_job import JobAudit, owned_job
 from test_stage1_desktop_touch import ROOT, SYSTEM32
 
 PORTS = {'23847', '23848'}
@@ -35,38 +35,48 @@ def processes():
             if len(row) >= 2 and row[0].casefold() in ROLES and row[1].isdecimal()}
 
 
-def phase(name, count, env, deadline, **mode):
+def phase(name, count, env, deadline, ownership, **mode):
     start = time.monotonic()
     utc_start = utc_now()
     remaining = deadline - start
     require(remaining > 0, 'Gate time budget exhausted')
     path = Path(env[RECEIPT_ENV])
     offset = path.stat().st_size
-    with owned_job([sys.executable, '-u', '-B', '-c', CHECK, name, str(count)],
-                   cwd=ROOT, env={**env, **mode}) as child:
-        try:
-            while child.poll() is None:
-                now = time.monotonic()
-                require(now < deadline, 'Gate time budget exhausted')
-                active = {}
-                for line in path.read_bytes()[offset:].splitlines(keepends=True):
-                    if not line.endswith(b'\n'):
-                        break
-                    row = json.loads(line)
-                    if row['kind'] == 'test_start':
-                        active[row['case']] = row['tick']
-                    elif row['kind'] == 'test_end':
-                        active.pop(row['case'], None)
-                require(all(now - tick < 90 for tick in active.values()), 'Individual test exceeded 90 seconds')
-                time.sleep(.1)
-        finally:
-            if child.poll() is None:
-                record('interrupted', phase=name, utc_start=utc_start, utc_end=utc_now())
-                # Exiting owned_job closes the watchdog's non-inherited Job handle.
-                # That also terminates the lab tree if Python never reaches finally.
+    audit = JobAudit()
+    ownership[name] = audit.summary
+    try:
+        with owned_job([sys.executable, '-u', '-B', '-c', CHECK, name, str(count)],
+                       audit=audit, cwd=ROOT, env={**env, **mode}) as child:
+            try:
+                while child.poll() is None:
+                    audit.sample()
+                    now = time.monotonic()
+                    require(now < deadline, 'Gate time budget exhausted')
+                    active = {}
+                    for line in path.read_bytes()[offset:].splitlines(keepends=True):
+                        if not line.endswith(b'\n'):
+                            break
+                        row = json.loads(line)
+                        if row['kind'] == 'test_start':
+                            active[row['case']] = row['tick']
+                        elif row['kind'] == 'test_end':
+                            active.pop(row['case'], None)
+                    require(all(now - tick < 90 for tick in active.values()), 'Individual test exceeded 90 seconds')
+                    time.sleep(.1)
+            finally:
+                if child.poll() is None:
+                    record('interrupted', phase=name, utc_start=utc_start, utc_end=utc_now())
+    finally:
+        record('phase_ownership', phase=name, **audit.summary)
+    require(clean_ownership(audit.summary), 'Phase ownership teardown unverified or forced')
     record('phase_end', phase=name, exit=child.returncode, utc_start=utc_start, utc_end=utc_now(),
            wall_ms=round(1000 * (time.monotonic() - start)))
     require(child.returncode == 0, 'Gate phase failed')
+
+
+def clean_ownership(summary):
+    return (summary.get('owned_alive') == 0 and summary.get('owned_windows') == 0
+            and summary.get('forced_cleanup') is False)
 
 
 def main():
@@ -78,7 +88,9 @@ def main():
     receipt = receipt_dir / 'timings.jsonl'
     os.environ[RECEIPT_ENV] = str(receipt)
     print('Runtime timing ledger created in the private temporary directory; not a reviewer summary', flush=True)
-    record('gate_start', utc_start=utc_now(), revision=UNVERIFIED, python=sys.version.split()[0],
+    revision, tracked_tree = observed_revision(ROOT)
+    record('gate_start', utc_start=utc_now(), revision=revision, tracked_tree=tracked_tree,
+           python=sys.version.split()[0],
            command='stage2-local-gate')
     try:
         addresses = listeners(PORTS)
@@ -91,6 +103,7 @@ def main():
     require(not any(name == 'notepad.exe' for name, _ in baseline), 'Close existing Notepad before the gate')
     require(clipboard_format_count() == 0, 'Clipboard must be empty before the gate; no clipboard changes made')
     record('preflight', listener_count=0, listener_addresses=[], clipboard_formats=0)
+    ownership = {}
     directory = None
     with event_window('Gate'):
         try:
@@ -99,15 +112,16 @@ def main():
                 env[RECEIPT_ENV] = str(receipt)
                 env['PATH'] = str(Path(sys.executable).parent) + os.pathsep + env.get('PATH', '')
                 env['RUSTPILOT_DESKTOP_TOUCH_RELEASE'] = str(ROOT / 'tmp/desktop-touch/releases/v2.4.6')
-                phase('test_stage2_gate', 4, env, deadline)
+                phase('test_stage2_gate', 4, env, deadline, ownership)
                 phase('test_stage2_boundary.Boundary.test_real_backend_and_uia_on_exclusive_test_desktop',
-                      1, env, deadline, RUSTPILOT_BOUNDARY_REAL='1')
-                phase('test_stage2_aggregator', 7, env, deadline, RUSTPILOT_STAGE2_LIVE='1')
+                      1, env, deadline, ownership, RUSTPILOT_BOUNDARY_REAL='1')
+                phase('test_stage2_aggregator', 7, env, deadline, ownership, RUSTPILOT_STAGE2_LIVE='1')
         finally:
             teardown = {
                 'sampled_process_roles': UNVERIFIED, 'listener_count': UNVERIFIED,
                 'listener_addresses': UNVERIFIED, 'clipboard_formats': UNVERIFIED,
-                'fixture_removed': UNVERIFIED, 'owned_windows': UNVERIFIED,
+                'fixture_removed': UNVERIFIED, 'owned_phases': ownership,
+                'owned_alive': UNVERIFIED, 'owned_windows': UNVERIFIED,
             }
             try:
                 current = processes() - baseline
@@ -137,11 +151,15 @@ def main():
                     pass
                 else:
                     teardown['fixture_removed'] = False
+            for field in ('owned_alive', 'owned_windows'):
+                counts = [summary.get(field) for summary in ownership.values()]
+                if len(counts) == 3 and all(type(count) is int for count in counts):
+                    teardown[field] = sum(counts)
             record('teardown', utc_end=utc_now(), **teardown)
             print('Teardown: ' + json.dumps(teardown, separators=(',', ':')), flush=True)
-            sampled = teardown['sampled_process_roles']
-            require(isinstance(sampled, dict) and not any(sampled.values()) and teardown['listener_count'] == 0
-                    and teardown['clipboard_formats'] == 0 and teardown['fixture_removed'] is True,
+            require(len(ownership) == 3 and all(map(clean_ownership, ownership.values()))
+                    and teardown['listener_count'] == 0 and teardown['clipboard_formats'] == 0
+                    and teardown['fixture_removed'] is True,
                     'Live gate teardown unverified or not clean')
 
 
