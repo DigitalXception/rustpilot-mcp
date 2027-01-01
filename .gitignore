@@ -23,3 +23,7 @@ tmp/
 /.pi/messenger/crew/*
 !/.pi/messenger/crew/config.json
 /docs/BLOCKER_STAGE_*.md
+/.pi/agent/
+/.pi/VISION.md
+/.pi/DECISIONS.md
+/.pi/extensions/rapid-interview.ts
