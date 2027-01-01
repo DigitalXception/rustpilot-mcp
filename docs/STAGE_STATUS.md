@@ -8,6 +8,14 @@
 | 3 | Ready · not started | Prove the deployed tunnel cannot bypass the verified local boundary. |
 | 4 | Not started | Require a verified Stage 3 launch and tunnel before the dummy-secret voice test. |
 
+### Stage 3 offline launcher checkpoint — live stage unchanged
+
+- Base: `9e1e2531d33ca56eb23349acdb4652072a4098a9`. Fixed, serializable dry manifests describe the owner-interactive task's authenticated aggregator action, the owner desktop shortcut to that task, and authenticated ingress only to `http://127.0.0.1:23848/mcp`. The runtime identifier source is the ignored `.env.local` filename only; the builder never opens it or handles its contents. The existing launch-plan API remains inert and is not an override for the fixed manifests.
+- Rollback describes removal only for recorded owned creations. Option B (UAC Secure Desktop) stays off by default; an explicitly approved, recorded change reverses only from the recorded post-change setting to the exact prior setting. Dry inputs are assertions, not verified host state.
+- `env -u RUSTPILOT_STAGE1_LIVE -u RUSTPILOT_STAGE2_LIVE -u RUSTPILOT_BOUNDARY_REAL -u RUSTPILOT_VAULT_PATH .venv/Scripts/python.exe -B -m unittest discover -s tests -p test_stage3_launcher.py -v` — exit 0, 8 passed, no skips (0.001 s). Same command without `-p test_stage3_launcher.py` — exit 0, 144 total: 129 passed and only the 15 known live skips (73.201 s), no failures/errors.
+- Before staging, `git diff --cached --name-only` was empty and `git diff --cached --quiet` exited 0. After staging, `git diff --cached --name-only` listed only this status, `src/rustpilot_mcp/launcher.py`, and `tests/test_stage3_launcher.py`; `git diff --cached --check`, `powershell.exe -NoProfile -NonInteractive -File scripts/verify_gate.ps1 -Staged`, and `python scripts/secret_scan.py` exited 0 (70 index entries and tracked working copies scanned).
+- These are synthetic serialization, mutation and validation checks, not dispatch, task registration, shortcut execution, tunnel authentication or routing, or observed UAC restoration. No activation, deployment, or live acceptance. Stage 2 Option A actual live desktop route and live T14 remain **PENDING / DEFERRED** to an authorized live window. Next: independent review of this offline checkpoint before any local commit; candidate-bound live request → route → result and Stage 3 deployment gates remain outstanding.
+
 ### Provisioning setup — independent setup-only SHIP; Stage 3 not started
 
 - `.venv/Scripts/python.exe -u -B -m unittest discover -s tests -p test_safe_push.py -v` — 14 passed in 35.477 s. `.venv/Scripts/python.exe -u -B -m unittest discover -s tests -q` with live flags unset — 71 passed, 15 expected skips, zero failures (86 total, 70.363 s). Receipts: `%TEMP%/rp-commander-review-v3-recovery-guards.json` and `%TEMP%/rp-commander-review-v3-recovery-offline.json`.
