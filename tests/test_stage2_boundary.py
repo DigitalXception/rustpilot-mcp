@@ -10,15 +10,19 @@ import socket
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 import time
 import unittest
 import uuid
 from contextlib import contextmanager
 
+from stage2_live_support import AuditFailure, assert_batch, assert_observation, http_partial_bytes, require, strict_json, walk
+from stage2_receipts import UNVERIFIED, record
+
 ROOT = Path(__file__).resolve().parents[1]
 TEST_BEARER = 'dummy-test-authorization' + '_' * 22
 NATIVE_FAIL = 'UPSTREAM_ERROR'
+HTTP_BODY_LIMIT = 1024 * 1024
 
 # Test process only: request normal HTTP shutdown through its inherited
 # stdin, not a network route. Abruptly killing the parent races Windows
@@ -95,7 +99,49 @@ def child_env(directory, release):
     return env
 
 
-def exchange(port, body, *, authorized=True, session=None, path='/mcp', sizes=None):
+def publish_boundary_row(kind, fields):
+    record(kind, **fields)
+    if kind == 'boundary_http_oversize':
+        print(f'FLAG: MCP response exceeds 8000 bytes: correlation={fields["correlation"]} '
+              f'http_body_B={fields["http_body_B"]}', flush=True)
+
+
+def boundary_row(evidence, kind, **fields):
+    if evidence is None:
+        publish_boundary_row(kind, fields)
+    else:
+        evidence.append((kind, fields))
+
+
+def reject_partial_boundary_body(data, evidence, *, transport):
+    size = len(data)
+    boundary_row(evidence, 'boundary_http_oversize' if size > 8000 else 'boundary_http_partial',
+                 correlation=UNVERIFIED, transport=transport, http_body_B=size, response_boundary=UNVERIFIED)
+    require(TEST_BEARER.encode() not in data, 'Dummy authorization appeared in an HTTP body')
+    raise AuditFailure('Boundary HTTP body framing unverified') from None
+
+
+def read_boundary_body(response, evidence, *, transport):
+    try:
+        # Read one byte beyond the limit to distinguish a complete body from
+        # a prefix. Bounded reads may return early even with Content-Length.
+        data = response.read(HTTP_BODY_LIMIT + 1)
+    except http.client.IncompleteRead as error:
+        reject_partial_boundary_body(http_partial_bytes(error), evidence, transport=transport)
+    except http.client.HTTPException:
+        raise AuditFailure('Boundary HTTP body framing unverified') from None
+    if len(data) > HTTP_BODY_LIMIT:
+        boundary_row(evidence, 'boundary_http_oversize', correlation=UNVERIFIED, transport=transport,
+                     http_body_B=UNVERIFIED, exceeds_B=HTTP_BODY_LIMIT)
+        require(TEST_BEARER.encode() not in data, 'Dummy authorization appeared in an HTTP body')
+        return None
+    if response.length not in (None, 0):
+        reject_partial_boundary_body(data, evidence, transport=transport)
+    return data
+
+
+def exchange(port, body, *, authorized=True, session=None, path='/mcp', sizes=None, metrics=None,
+             evidence=None, correlation=UNVERIFIED):
     headers = {'Accept': 'application/json, text/event-stream', 'Content-Type': 'application/json'}
     if authorized:
         headers['Authorization'] = 'Bearer ' + TEST_BEARER
@@ -104,13 +150,34 @@ def exchange(port, body, *, authorized=True, session=None, path='/mcp', sizes=No
     with_connection = http.client.HTTPConnection('127.0.0.1', port, timeout=24)
     try:
         with_connection.request('POST', path, json.dumps(body), headers)
-        response = with_connection.getresponse()
-        data = response.read(1024 * 1024)
+        try:
+            response = with_connection.getresponse()
+        except http.client.HTTPException:
+            raise AuditFailure('Boundary HTTP status or headers unverified') from None
+        data = read_boundary_body(response, evidence, transport='loopback-http')
+        require(data is not None, 'Boundary HTTP response exceeded the body limit')
         if sizes is not None:
             sizes.append(len(data))
-        if len(data) > 8000:
-            print(f'FLAG: MCP response exceeds 8000 bytes: {len(data)} B', flush=True)
-        return response.status, response.getheader('Mcp-Session-Id'), json.loads(data) if data else None
+        matched = UNVERIFIED
+        try:
+            require(TEST_BEARER.encode() not in data, 'Dummy authorization appeared in an HTTP body')
+            try:
+                frame = strict_json(data) if data else None
+            except (ValueError, RecursionError):
+                raise AuditFailure('Invalid boundary HTTP body') from None
+            require(not any(TEST_BEARER in node for node in walk(frame) if isinstance(node, str)),
+                    'Dummy authorization appeared in decoded HTTP content')
+            if (response.status == 200 and isinstance(frame, dict) and frame.get('jsonrpc') == '2.0'
+                    and type(frame.get('id')) is int and frame['id'] == body.get('id')
+                    and ('result' in frame) != ('error' in frame)):
+                matched = correlation
+        finally:
+            if len(data) > 8000:
+                boundary_row(evidence, 'boundary_http_oversize', correlation=matched, transport='loopback-http',
+                             http_body_B=len(data))
+        if metrics is not None:
+            metrics.update(http_body_B=len(data), est_text_tokens=(len(data.decode('utf-8', errors='replace')) + 3) // 4)
+        return response.status, response.getheader('Mcp-Session-Id'), frame
     finally:
         with_connection.close()
 
@@ -125,30 +192,56 @@ SLEEP = {'steps': [{'tool': 'sleep', 'params': {'ms': 10}}]}
 
 
 class MCP:
-    def __init__(self, test, port):
+    def __init__(self, test, port, *, evidence=None):
         self.test, self.port, self.seq = test, port, 1
         self.sizes = []
-        status, self.session, frame = exchange(port, INIT)
+        self.evidence = evidence
+        self._request_labels = 0
+        status, self.session, frame = exchange(port, INIT, evidence=evidence)
         test.assertEqual(status, 200)
         test.assertIsNotNone(self.session)
-        test.assertEqual(frame['result']['serverInfo']['name'], 'rustpilot-mcp')
-        status, _, _ = exchange(port, {'jsonrpc': '2.0', 'method': 'notifications/initialized'}, session=self.session)
+        test.assertTrue(frame['result']['serverInfo']['name'] == 'rustpilot-mcp', 'Unexpected boundary server')
+        status, _, _ = exchange(port, {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+                                session=self.session, evidence=evidence)
         test.assertEqual(status, 202)
 
     def call(self, tool, **args):
         return self.rpc('tools/call', {'name': tool, 'arguments': args})
 
+    def call_with_correlation(self, tool, **args):
+        return self.rpc_with_correlation('tools/call', {'name': tool, 'arguments': args})
+
     def rpc(self, method, params):
+        return self.rpc_with_correlation(method, params)[0]
+
+    def rpc_with_correlation(self, method, params):
         self.seq += 1
+        self._request_labels += 1
+        correlation = f'boundary-http-request-{self._request_labels:02d}'
         req = request(method, params, self.seq)
-        status, _, frame = exchange(self.port, req, session=self.session, sizes=self.sizes)
+        metrics = {}
+        status, _, frame = exchange(self.port, req, session=self.session, sizes=self.sizes, metrics=metrics,
+                                    evidence=self.evidence, correlation=correlation)
         self.test.assertEqual(status, 200)
-        self.test.assertEqual(frame['id'], self.seq)
-        return frame['result']
+        self.test.assertTrue(isinstance(frame, dict) and frame.get('jsonrpc') == '2.0'
+                             and type(frame.get('id')) is int and frame['id'] == self.seq
+                             and 'result' in frame and 'error' not in frame,
+                             'Invalid or unexpected boundary RPC response ID')
+        result = frame['result']
+        if self.evidence is not None:
+            boundary_row(self.evidence, 'boundary_http', correlation=correlation, method=method,
+                         http_status=status, **metrics)
+        return result, correlation
 
 
 @contextmanager
-def fixed_route_relay(aggregator_port):
+def fixed_route_relay(aggregator_port, *, evidence=None):
+    failed = Event()
+
+    class RelayServer(ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            failed.set()
+
     class Relay(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -163,7 +256,17 @@ def fixed_route_relay(aggregator_port):
                 outbound = {key: self.headers[key] for key in approved if self.headers.get(key) is not None}
                 connection.request('POST', '/mcp', self.rfile.read(int(self.headers['Content-Length'])), outbound)
                 response = connection.getresponse()
-                data = response.read(1024 * 1024)
+                try:
+                    data = read_boundary_body(response, evidence, transport='loopback-http-relay')
+                except AuditFailure:
+                    data = None
+                if data is None:
+                    failed.set()
+                    self.send_response(502)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                require(TEST_BEARER.encode() not in data, 'Dummy authorization appeared in an HTTP body')
                 self.send_response(response.status)
                 for key in ('Content-Type', 'Mcp-Session-Id'):
                     if value := response.getheader(key):
@@ -174,7 +277,7 @@ def fixed_route_relay(aggregator_port):
             finally:
                 connection.close()
 
-    with ThreadingHTTPServer(('127.0.0.1', 0), Relay) as server:
+    with RelayServer(('127.0.0.1', 0), Relay) as server:
         runner = Thread(target=server.serve_forever, daemon=True)
         runner.start()
         try:
@@ -182,6 +285,7 @@ def fixed_route_relay(aggregator_port):
         finally:
             server.shutdown()
             runner.join(2)
+            require(not failed.is_set(), 'Boundary relay failed; details suppressed')
 
 
 def free_fixture_port():
@@ -221,13 +325,13 @@ class BoundaryFixture(unittest.TestCase):
                                 creationflags=subprocess.CREATE_NO_WINDOW)
 
     @contextmanager
-    def server(self, release, *, native_disabled=False):
+    def server(self, release, *, native_disabled=False, evidence=None):
         with self.launch(release, http=True, native_disabled=native_disabled) as proc:
             try:
                 stop = time.monotonic() + 12
                 while time.monotonic() < stop and proc.poll() is None:
                     try:
-                        status, _, _ = exchange(self.port, INIT, authorized=False)
+                        status, _, _ = exchange(self.port, INIT, authorized=False, evidence=evidence)
                     except OSError:
                         time.sleep(0.1)
                         continue
@@ -245,6 +349,11 @@ class BoundaryFixture(unittest.TestCase):
                         proc.terminate()
                         proc.wait(timeout=5)
                         self.fail('fixture did not shut down after EOF')
+                require(TEST_BEARER.encode() not in proc.stderr.read(),
+                        'Dummy authorization appeared on the HTTP fixture diagnostic stream')
+                if evidence is not None:
+                    for kind, fields in evidence:
+                        publish_boundary_row(kind, fields)
 
     def assert_retired_closed(self):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -364,20 +473,34 @@ class Boundary(BoundaryFixture):
         # desktop are required before running this test.
         release = Path(os.environ['RUSTPILOT_DESKTOP_TOUCH_RELEASE'])
         self.assertTrue(release.is_absolute() and (release / 'dist' / 'index.js').is_file())
-        with scratch() as (hwnd, _, title), self.server(release), fixed_route_relay(self.port) as relay:
+        evidence = []
+        self._verify_boundary_routes(
+            evidence, scratch_scope=scratch(), server_scope=self.server(release, evidence=evidence),
+            relay_scope=fixed_route_relay(self.port, evidence=evidence),
+        )
+
+    def _verify_boundary_routes(self, evidence, *, scratch_scope, server_scope, relay_scope):
+        with (scratch_scope as (hwnd, _, title), server_scope, relay_scope as relay):
             hwnd = str(hwnd)
             self.assert_retired_closed()
             self.assertEqual(self._denied_route_status(relay), 404)
-            mcp = MCP(self, relay)
+            mcp = MCP(self, relay, evidence=evidence)
             batch = self.result(mcp.call('desktop_batch', **SLEEP))
-            self.assertEqual(batch['steps_completed'], 1)
-            direct = self.result(mcp.call('desktop_observe', hwnd=hwnd))
-            mixed = self.result(mcp.call('desktop_batch', steps=[{'tool': 'screenshot', 'params': {'hwnd': hwnd}}]))
-            for data in (direct, mixed['results'][0]['result']):
-                self.assertEqual(data['provenance'], {'engine': 'rust-uia', 'fresh': True})
-                self.assertEqual(data['window']['hwnd'], hwnd)
-                self.assertTrue(data['window']['title'] == title, 'wrong fixture target')
-                self.assertTrue(any(e['name'] == 'Stage one UIA button' for e in data['elements']))
+            self.assertTrue(batch['steps_completed'] == 1, 'Boundary sleep batch did not complete')
+            direct, direct_label = mcp.call_with_correlation('desktop_observe', hwnd=hwnd)
+            steps = [{'tool': 'screenshot', 'params': {'hwnd': hwnd}}]
+            mixed, batch_label = mcp.call_with_correlation('desktop_batch', steps=steps)
+            for reply, correlation, tool, leg in ((direct, direct_label, 'desktop_observe', 'direct'),
+                                                  (mixed, batch_label, 'desktop_batch', 'screenshot')):
+                data = self.result(reply)
+                if leg == 'screenshot':
+                    assert_batch(data, steps, hwnd, title)
+                else:
+                    assert_observation(data, hwnd, title)
+                boundary_row(evidence, 'live_route', case='boundary', correlation=correlation, method='tools/call',
+                             tool=tool, verified_leg=leg, mode='text', target='owned-scratch',
+                             transport='loopback-http-relay-to-aggregator', backend='rust-uia', fresh=True,
+                             result='owned-scratch-uia-verified')
             self.error(mcp.call('desktop_observe', hwnd=str(2**64 - 1)), NATIVE_FAIL)
             self.result(mcp.call('blind_mode_enter', reason='dummy-boundary-check'))
             self.error(mcp.call('desktop_observe', hwnd=hwnd), 'BLIND_MODE_ACTIVE')

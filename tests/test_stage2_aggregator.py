@@ -15,25 +15,25 @@ import subprocess
 import sys
 import tempfile
 import time
-from traceback import walk_tb
 import unittest
 import zlib
 from uuid import uuid4
 
 from stage2_owned_job import owned_job
 
-from stage2_receipts import RECEIPT_ENV, event_window, listeners, record
+from stage2_receipts import RECEIPT_ENV, UNVERIFIED, event_window, listeners, record
 from stage2_live_support import (
     AuditFailure, CANARY, CAPTURE_FAILURE_SECRET, JSON_SECRET, PASTE, SECRET_BYTES, SECRETS,
-    SHORT_TERMINAL, Stdio, WireMeter, assert_no_images, assert_os_clipboard_receipt,
+    SHORT_TERMINAL, STAGE1_PARTIAL_PREFIX, Stdio, WireMeter, assert_batch, assert_no_images, assert_observation,
+    assert_os_clipboard_receipt,
     assert_second_process_rejected, child_env,
     clipboard_empty, clipboard_history_flags, contended_replacement_format, edit_value,
     focus_notepad_editor, hold_clipboard,
-    notepad, notepad_has_focus, objects, pin_test_file, require, scratch_title,
+    notepad, notepad_has_focus, objects, pin_test_file, require, safe_test_error, scratch_title,
     stage_oversized_clipboard, threaded_clipboard_hold, tool, walk,
 )
 from test_stage1_desktop_touch import (
-    POWERSHELL, ROOT, SCRATCH_BUTTON, SCRATCH_LABEL, scratch, scratch_console, user32, window_pid,
+    POWERSHELL, ROOT, scratch, scratch_console, user32, window_pid,
 )
 
 REQUIRED = object()
@@ -200,38 +200,6 @@ def steps_for(hwnd):
             {'tool': 'screenshot', 'params': {'hwnd': str(hwnd), 'detail': 'text', 'ocrFallback': 'never'}}]
 
 
-def assert_observation(result, hwnd, title):
-    assert_no_images(result)
-    observed = list(walk(result))
-    require(str(hwnd) in observed and title in observed,
-            'Observation lacked the owned scratch HWND or title')
-    require(SCRATCH_BUTTON in observed and SCRATCH_LABEL in observed,
-            'Observation lacked the live scratch UIA button or label')
-    provenance = next((item['provenance'] for item in objects(result)
-                       if isinstance(item.get('provenance'), dict)
-                       and item['provenance'].keys() == {'engine', 'fresh'}
-                       and item['provenance']['engine'] == 'rust-uia'
-                       and item['provenance']['fresh'] is True), None)
-    require(provenance is not None, 'Observation lacked fresh Rust UIA provenance')
-    require(not any(item.get('ok') is False or item.get('ocrFallbackFired')
-                    or item.get('uiaError') for item in objects(result)), 'Observation reported a UIA failure')
-    return provenance
-
-
-def assert_batch(result, steps, hwnd, title):
-    assert_no_images(result)
-    n = len(steps)
-    batch = next((item for item in objects(result) if item.get('steps_total') == n
-                  and item.get('steps_completed') == n and isinstance(item.get('results'), list)), None)
-    require(batch is not None, 'Live batch did not complete all steps')
-    rows = batch['results']
-    require(len(rows) == n and all(isinstance(row, dict) and row.get('step') == i
-                                  and row.get('ok') is True and row.get('tool') == step['tool']
-                                  for i, (row, step) in enumerate(zip(rows, steps))),
-            'Live batch did not report successful ordered results')
-    assert_observation(rows[-1], hwnd, title)
-
-
 def race_pair(mcp, first, second, *before_waiter):
     holder, = mcp.send_many([first])
     mcp.expect_marks(*before_waiter)
@@ -239,7 +207,7 @@ def race_pair(mcp, first, second, *before_waiter):
     mcp.expect_marks('contended')
     replies = mcp.receive([holder, waiter])
     require(replies[holder][1] < replies[waiter][1], 'Racing MCP results arrived out of order')
-    return replies[holder][0], replies[waiter][0]
+    return tuple((replies[ident][0], replies[ident][2]) for ident in (holder, waiter))
 
 
 def exercise_gate(mcp, hwnd, *, clear_clipboard):
@@ -249,21 +217,22 @@ def exercise_gate(mcp, hwnd, *, clear_clipboard):
     batch = tool('desktop_batch', steps=steps)
     enter = tool('blind_mode_enter', reason=REASON)
     exit_call = tool('blind_mode_exit', clear_clipboard=clear_clipboard)
-    allowed, entered = race_pair(mcp, batch, enter, 'acquired-batch', 'write-native')
+    (allowed, allowed_label), (entered, _) = race_pair(mcp, batch, enter, 'acquired-batch', 'write-native')
     mcp.expect_marks('matched', 'write-native', 'matched', 'leaving-batch-open',
                      'acquired-enter', 'leaving-enter-blind')
     require(payload(entered).get('active') is True, 'Waiting entry did not take effect')
     require(payload(mcp.request(*exit_call)).get('active') is False, 'First racing exit failed')
     mcp.expect_marks('acquired-exit', 'leaving-exit-open')
-    entered, denied = race_pair(mcp, enter, batch, 'acquired-enter')
+    (entered, _), (denied, denied_label) = race_pair(mcp, enter, batch, 'acquired-enter')
     mcp.expect_marks('leaving-enter-blind', 'acquired-batch', 'leaving-batch-blind')
     require(payload(entered).get('active') is True, 'Leading entry did not take effect')
     assert_denied(denied, 'waiting batch')
     state = payload(mcp.request(*tool('blind_mode_status')))
-    require(state.get('active') is True and state.get('upstream_dispatch_count') == 2,
+    count = state.get('upstream_dispatch_count')
+    require(state.get('active') is True and type(count) is int and count == 2,
             'Expected exactly two native dispatches, both from the leading batch')
     require(payload(mcp.request(*exit_call)).get('active') is False, 'Second racing exit failed')
-    return payload(allowed), steps
+    return payload(allowed), steps, allowed_label, denied_label
 
 
 class MeteredResult:
@@ -280,27 +249,11 @@ class MeteredResult:
         self.result.addSuccess(test)
         self.passed = True
 
-    @staticmethod
-    def _safe(err):
-        exc = err[1]
-        if type(exc) is AuditFailure:
-            message = str(exc)
-        else:
-            locations = []
-            for frame, line in walk_tb(err[2]):
-                filename = Path(frame.f_code.co_filename).name
-                if filename in {'test_stage2_aggregator.py', 'stage2_live_support.py',
-                                'test_stage1_desktop_touch.py', 'store.py'}:
-                    locations.append(f'{filename}:{line}')
-            at = ' at ' + ' → '.join(locations) if locations else ''
-            message = f'Unexpected {type(exc).__name__}{at}; details suppressed'
-        return AssertionError, AssertionError(message), None
-
     def addError(self, test, err):
-        self.result.addError(test, self._safe(err))
+        self.result.addError(test, safe_test_error(err))
 
     def addFailure(self, test, err):
-        self.result.addFailure(test, self._safe(err))
+        self.result.addFailure(test, safe_test_error(err))
 
 
 @unittest.skipUnless(os.environ.get('RUSTPILOT_STAGE2_LIVE') == '1', 'Set RUSTPILOT_STAGE2_LIVE=1 for the Windows live gate')
@@ -308,11 +261,13 @@ class Live(unittest.TestCase):
     # Zero-pad T8/T9 method names so the regression and cleanup check is last.
     passed = set()
     directories = set()
+    cache_checked = set()
 
     @classmethod
     def setUpClass(cls):
         cls.passed = set()
         cls.directories = set()
+        cls.cache_checked = set()
 
     def run(self, result=None):
         if os.environ.get('RUSTPILOT_STAGE2_LIVE') != '1':
@@ -333,7 +288,8 @@ class Live(unittest.TestCase):
                       f'cleanup_ms={(finished - self.cleanup_started) * 1000:.2f}', flush=True)
             print(f'{label} {"PASS" if sanitized.passed else "FAIL"}: '
                   f'total_ms={(finished - self.started) * 1000:.2f} '
-                  f'received_B={self.meter.received} est_text_tokens={(self.meter.text_chars + 3) // 4}', flush=True)
+                  f'stdio_received_B={self.meter.received} local_output_B={self.meter.local_bytes} '
+                  f'est_text_tokens={(self.meter.text_chars + 3) // 4}', flush=True)
         return original
 
     def tearDown(self):
@@ -359,6 +315,7 @@ class Live(unittest.TestCase):
         if self.meter.label == 'T10':
             command = [sys.executable, str(ROOT / 'tests/stage2_gate_driver.py')]
         self.mcp = Stdio(self.path, self.meter, command=command)
+        self.addCleanup(self.check_stage2_cache)
         self.addCleanup(self.cleanup_session)
         self.mcp.initialize()
         sample = listeners({'23847'})
@@ -721,17 +678,29 @@ class Live(unittest.TestCase):
     def test_T10_blind_gate(self):
         self.clipboard()
         with scratch() as (hwnd, _, title), scratch_console() as (pane, _):
-            allowed, steps = exercise_gate(self.mcp, hwnd, clear_clipboard=True)
+            allowed, steps, allowed_label, denied_label = exercise_gate(self.mcp, hwnd, clear_clipboard=True)
             assert_batch(allowed, steps, hwnd, title)
-            assert_observation(allowed['results'][0], hwnd, title)
+            assert_observation(allowed['results'][0], hwnd, title, batch_row=True)
             self.assert_clipboard_empty()
             initial = self.dispatch_count(active=False)
             require(initial == 2, 'Exit replayed a racing request')
-            frame = self.mcp.request(*tool('desktop_observe', hwnd=str(hwnd), mode='image'))
+            record('live_route', case='T10', correlation=allowed_label, method='tools/call', tool='desktop_batch',
+                   scenario='batch-before-blind-entry', mode='text', target='owned-scratch',
+                   transport='aggregator-stdio', backend='rust-uia', verified_leg='screenshot', fresh=True,
+                   result='ordered-batch-with-owned-scratch-uia-verified')
+            record('live_route', case='T10', correlation=denied_label, method='tools/call', tool='desktop_batch',
+                   scenario='blind-entry-before-batch', mode='text', target='owned-scratch',
+                   transport='aggregator-stdio', backend='blocked-dispatch',
+                   result='BLIND_MODE_ACTIVE', unchanged_dispatch_count=initial)
+            frame, image_correlation = self.mcp.request_with_correlation(
+                *tool('desktop_observe', hwnd=str(hwnd), mode='image'))
             self.mcp.expect_marks('write-capture', 'matched')
             assert_scoped_png(frame, hwnd, title)
             calibrated = self.dispatch_count(active=False)
             require(calibrated == initial + 1, 'Transport count did not increment once for the allowed scoped PNG')
+            record('live_route', case='T10', correlation=image_correlation, method='tools/call',
+                   tool='desktop_observe', mode='image', target='owned-scratch', transport='aggregator-stdio',
+                   backend='private-capture-stdio', result='scoped-png-verified')
             self.stage_clipboard('RP_STAGE2_BLIND_CLIPBOARD')
             self.call('blind_mode_enter', reason=REASON)
             require(self.dispatch_count(active=True) == calibrated, 'Blind entry dispatched upstream')
@@ -766,10 +735,15 @@ class Live(unittest.TestCase):
             # Multiple in-flight requests on one real SDK transport, including an idempotent enter.
             ids = self.mcp.send_many([request for _, request in probes] + [tool('blind_mode_enter', reason=REASON)])
             replies = self.mcp.receive(ids)
+            probe_correlations = [replies[ident][2] for ident in ids[:-1]]
             for request_id, (label, _) in zip(ids, probes):
                 assert_denied(replies[request_id][0], label)
             require(payload(replies[ids[-1]][0]).get('active') is True, 'Concurrent enter lost the lock')
             require(self.dispatch_count(active=True) == calibrated, 'A denied blind-mode request dispatched upstream')
+            for correlation, (label, (_, params)) in zip(probe_correlations, probes, strict=True):
+                record('live_route', case='T10', correlation=correlation, method='tools/call', tool=params['name'],
+                       scenario=label, transport='aggregator-stdio', backend='blocked-dispatch',
+                       result='BLIND_MODE_ACTIVE', unchanged_dispatch_count=calibrated)
             require(self.read_clipboard() == 'RP_STAGE2_BLIND_CLIPBOARD', 'Denied calls changed the dummy clipboard')
             # Cause a real OS failure, not an injected exception. An exit that
             # cannot clear the clipboard must not silently disarm the gate.
@@ -788,10 +762,15 @@ class Live(unittest.TestCase):
             require(self.call('blind_mode_status').get('clipboard_cleanup_pending') is False,
                     'Verified explicit clear did not resolve pending cleanup')
             require(self.dispatch_count(active=False) == calibrated, 'Blind exit dispatched upstream')
-            assert_observation(self.call('desktop_observe', hwnd=str(hwnd), mode='text'), hwnd, title)
+            frame, correlation = self.mcp.request_with_correlation(
+                *tool('desktop_observe', hwnd=str(hwnd), mode='text'))
+            assert_no_images(frame)
+            assert_observation(payload(frame), hwnd, title)
             require(self.dispatch_count(active=False) == calibrated + 1, 'Allowed observation did not dispatch exactly once')
-
             self.mcp.expect_marks('write-native', 'matched')
+            record('live_route', case='T10', correlation=correlation, method='tools/call',
+                   tool='desktop_observe', mode='text', target='owned-scratch', transport='aggregator-stdio',
+                   backend='private-native-stdio/rust-uia', fresh=True, result='owned-scratch-uia-verified')
 
     def terminal_redaction(self, name, secret):
         value = self.export(name, 'RP_S2', secret)
@@ -898,27 +877,62 @@ class Live(unittest.TestCase):
             changed = f'RP freshness {uuid4().hex}'
             with scratch_title(hwnd, title, changed):
                 self.meter.steady = True
-                frame = self.mcp.request(*tool('desktop_observe', hwnd=str(hwnd), mode='text'))
+                frame, correlation = self.mcp.request_with_correlation(
+                    *tool('desktop_observe', hwnd=str(hwnd), mode='text'))
                 assert_no_images(frame)
                 result = payload(frame)
-                proof = assert_observation(result, hwnd, changed)
+                assert_observation(result, hwnd, changed)
                 require(title not in walk(result), 'Steady observation still contained the warm title')
-                record('live_route', method='tools/call', tool='desktop_observe', mode='text',
-                       transport='aggregator-stdio', backend=proof['engine'], fresh=proof['fresh'],
-                       freshness_check='post-warm-title-change-observed', response_id=frame['id'],
+                record('live_route', case='T13', correlation=correlation, method='tools/call',
+                       tool='desktop_observe', mode='text', target='owned-scratch', transport='aggregator-stdio',
+                       backend='rust-uia', fresh=True, freshness_check='post-warm-title-change-observed',
                        result='owned-scratch-uia-verified')
-                assert_batch(self.call('desktop_batch', steps=steps), steps, hwnd, changed)
+                frame, correlation = self.mcp.request_with_correlation(*tool('desktop_batch', steps=steps))
+                assert_no_images(frame)
+                result = payload(frame)
+                assert_batch(result, steps, hwnd, changed)
+                record('live_route', case='T13', correlation=correlation, method='tools/call',
+                       tool='desktop_batch', mode='text', target='owned-scratch', transport='aggregator-stdio',
+                       backend='rust-uia', verified_leg='screenshot', other_backend='unverified', fresh=True,
+                       result='ordered-batch-with-owned-scratch-uia-verified')
+
+    def check_stage2_cache(self):
+        # The upstream cache home is a direct child of this fixture's TEMP.
+        # Check before TemporaryDirectory could silently remove a leftover.
+        try:
+            require(not any(path.name.casefold().startswith('rustpilot-desktop-')
+                            for path in self.directory.iterdir()),
+                    'Stage 2 desktop cache home remained after child shutdown')
+        except OSError:
+            raise AuditFailure('Stage 2 desktop cache metadata unverified') from None
+        type(self).cache_checked.add(self.directory)
+
+    def verify_t14_prerequisites(self):
+        prior = type(self).directories - {self.directory}
+        for path in prior:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise AuditFailure('Prior Stage 2 fixture removal unverified') from None
+            raise AuditFailure('A previous Stage 2 temporary directory still exists')
+        require(len(prior) == 6 and prior == type(self).cache_checked,
+                'Stage 2 cache cleanup evidence is incomplete')
+        require(not any(self.directory.iterdir()), 'T14 fixture was not empty before legacy startup')
+        record('t14_private_cleanup', prior_fixtures_removed=len(prior), cache='no-stage2-cache-observed')
 
     def test_T14_regression_and_cleanup(self):
         require(type(self).passed == {'T8', 'T9', 'T10', 'T11', 'T12', 'T13'},
                 'T14 requires T8–T13 to pass in the same live invocation with zero skips')
+        self.verify_t14_prerequisites()
         with self.subtests_environment() as env:
             scan = self.local_check([sys.executable, '-u', '-B', 'scripts/secret_scan.py'], env, 30)
             require(scan == 0, 'Repository secret scan failed')
             script = ('import sys, unittest\n'
                       'sys.path.insert(0, "tests")\n'
                       'from stage2_live_support import run_stage1\n'
-                      'run_stage1(unittest.defaultTestLoader.loadTestsFromName("test_stage1_desktop_touch.Live"))\n')
+                      'run_stage1(unittest.defaultTestLoader.loadTestsFromName("test_stage1_desktop_touch.Live"), stream=True)\n')
             env['RUSTPILOT_STAGE1_LIVE'] = '1'
             if RECEIPT_ENV in os.environ:
                 env[RECEIPT_ENV] = os.environ[RECEIPT_ENV]
@@ -928,17 +942,23 @@ class Live(unittest.TestCase):
                       '-File', 'scripts/start_desktop_touch.ps1', '-Stage1LabOnly', '-Exclusive', '-Action']
             # Own Start before it or its detached worker can run, and keep the
             # Job live through regression. Closing it also covers partial start.
-            with owned_job([*runner, 'Start'], cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL) as start:
-                require(start.wait(timeout=15) == 0, 'Stage 1 lab runner did not start')
-                self.assert_lab_loopback('start')
-                regression = self.local_check([sys.executable, '-u', '-B', '-c', script], env, 60, stage1=True)
-                self.assert_lab_loopback('end')
-            deadline = time.monotonic() + 3
-            while (remaining := listeners({'23847'})) and time.monotonic() < deadline:
-                time.sleep(.05)
-            require(not remaining, 'Owned Stage 1 lab listener did not stop')
-            require(regression == 0, 'Full live Stage 1 regression did not pass seven tests with zero skips')
+            try:
+                with owned_job([*runner, 'Start'], cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL) as start:
+                    require(start.wait(timeout=15) == 0, 'Stage 1 lab runner did not start')
+                    self.assert_lab_loopback('start')
+                    regression = self.local_check([sys.executable, '-u', '-B', '-c', script], env, 60, stage1_stream=True)
+                    self.assert_lab_loopback('end')
+                    require(regression == 0, 'Full live Stage 1 regression did not pass seven tests with zero skips')
+            finally:
+                failing = sys.exc_info()[0] is not None
+                try:
+                    self.verify_lab_stopped()
+                except Exception:
+                    if not failing:
+                        raise
+            record('t14_regression', transport='loopback-http', passed=7, native_t5='PASS_RUST_UIA',
+                   native_t5_transport='local-native-verdict')
             print('T14 Stage 1: 7 passed, 0 failures, 0 skips; T5 PASS_RUST_UIA', flush=True)
         require(not any(path.exists() for path in type(self).directories if path != self.directory),
                 'A previous Stage 2 temporary directory still exists')
@@ -947,10 +967,26 @@ class Live(unittest.TestCase):
         print('T14 cleanup: prior temporary directories removed, no repository vault data, secret scan passed', flush=True)
 
     @staticmethod
+    def verify_lab_stopped():
+        try:
+            deadline = time.monotonic() + 3
+            while (remaining := listeners({'23847'})) and time.monotonic() < deadline:
+                time.sleep(.05)
+        except (OSError, subprocess.SubprocessError, AuditFailure):
+            record('t14_loopback_sample', phase='after-stop', listener_count=UNVERIFIED,
+                   listener_addresses=UNVERIFIED)
+            raise AuditFailure('Owned Stage 1 lab listener sample unverified') from None
+        record('t14_loopback_sample', phase='after-stop', listener_count=len(remaining),
+               listener_addresses=[] if not remaining else UNVERIFIED)
+        require(not remaining, 'Owned Stage 1 lab listener did not stop')
+
+    @staticmethod
     def assert_lab_loopback(phase):
         sample = listeners({'23847'})
-        require(sample == ['127.0.0.1:23847'], 'Stage 1 lab listener is not exclusively IPv4 loopback')
-        record('t14_loopback_sample', phase=phase, listener_count=len(sample), address=sample[0])
+        verified = sample == ['127.0.0.1:23847']
+        record('t14_loopback_sample', phase=phase, listener_count=len(sample),
+               listener_addresses=sample if verified or not sample else UNVERIFIED)
+        require(verified, 'Stage 1 lab listener is not exclusively IPv4 loopback')
         print(f'T14 lab {phase}: 127.0.0.1:23847 only', flush=True)
 
     @contextmanager
@@ -959,14 +995,34 @@ class Live(unittest.TestCase):
             yield child_env(Path(value) / 'state.json')
         require(not Path(value).exists(), 'Stage 1 temporary directory was not removed')
 
-    def local_check(self, command, env, timeout, *, stage1=False):
-        result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, timeout=timeout,
-                                creationflags=subprocess.CREATE_NO_WINDOW)
+    def local_check(self, command, env, timeout, *, stage1=False, stage1_stream=False):
+        observations_persisted = bool(env.get(RECEIPT_ENV))
+        try:
+            result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, timeout=timeout,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+        except subprocess.TimeoutExpired as error:
+            if not stage1_stream:
+                raise
+            for pipe in (error.stdout or b'', error.stderr or b''):
+                self.meter.count(pipe, local=True)
+            self.meter.stage1_stream(error.stdout or b'', exited_successfully=False,
+                                     observations_persisted=observations_persisted)
+            require(not any(value in pipe for pipe in (error.stdout or b'', error.stderr or b'')
+                            for value in SECRET_BYTES), 'Plaintext canary in regression output')
+            raise AuditFailure('Stage 1 regression timed out') from None
         for stream in (result.stdout, result.stderr):
-            self.meter.count(stream, local=True)
             require(not any(value in stream for value in SECRET_BYTES), 'Plaintext canary in regression output')
-        if stage1 and result.returncode == 0:
-            self.meter.stage1(result.stdout)
+            self.meter.count(stream, local=True)
+        if stage1_stream:
+            self.meter.stage1_stream(result.stdout, exited_successfully=result.returncode == 0,
+                                     observations_persisted=observations_persisted)
+        elif stage1:
+            if result.returncode == 0:
+                self.meter.stage1(result.stdout)
+            else:
+                prefix = STAGE1_PARTIAL_PREFIX.encode('ascii')
+                if result.stderr.startswith(prefix):
+                    self.meter.stage1(result.stderr[len(prefix):], passed=False)
         return result.returncode
 
     def assert_no_repo_state(self):

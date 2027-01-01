@@ -3,7 +3,10 @@
 import base64
 import ctypes
 from ctypes import wintypes
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextvars import ContextVar
+import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -13,9 +16,11 @@ import subprocess
 import sys
 from threading import Event, Thread
 import time
+from traceback import walk_tb
 import unittest
 
-from test_stage1_desktop_touch import ROOT, SYSTEM32, WM_CLOSE, WM_GETTEXT, user32, window_pid
+from test_stage1_desktop_touch import (ROOT, SCRATCH_BUTTON, SCRATCH_LABEL, SYSTEM32, WM_CLOSE, WM_GETTEXT,
+                                       user32, window_pid)
 
 CANARY = 'RP_STAGE2_CANARY_9f8e7d6c5b4a_SECRET'
 PASTE = 'RP_STAGE2_PASTE_2a4c6e8f_DUMMY'
@@ -30,6 +35,7 @@ SECRETS = (CANARY, PASTE, SHORT_TERMINAL, JSON_SECRET, CAPTURE_FAILURE_SECRET, O
 WIRE_CANARIES = (*SECRETS, JSON_KEY, JSON_VALUE)
 SECRET_BYTES = tuple(value.encode(codec) for value in WIRE_CANARIES
                      for codec in ('ascii', 'utf-16-le', 'utf-16-be'))
+STAGE1_PARTIAL_PREFIX = 'T14 partial response measurements: '
 
 
 class AuditFailure(AssertionError):
@@ -38,7 +44,31 @@ class AuditFailure(AssertionError):
 
 def require(condition, diagnostic):
     if not condition:
-        raise AuditFailure(diagnostic)
+        raise AuditFailure(diagnostic) from None
+
+
+def safe_test_error(err):
+    exc = err[1]
+    if type(exc) is AuditFailure:
+        # Keep the fixed message, not a chained exception or its traceback.
+        return AuditFailure, AuditFailure(str(exc)), None
+    locations = []
+    for frame, line in walk_tb(err[2]):
+        filename = Path(frame.f_code.co_filename).name
+        if filename in {'test_stage2_aggregator.py', 'stage2_live_support.py', 'stage2_receipts.py',
+                        'test_stage2_boundary.py', 'test_stage1_desktop_touch.py', 'store.py'}:
+            locations.append(f'{filename}:{line}')
+    at = ' at ' + ' → '.join(locations) if locations else ''
+    return AuditFailure, AuditFailure('Unexpected harness error' + at + '; details suppressed'), None
+
+
+def http_partial_bytes(error):
+    # CPython's chunked read reports previously completed chunks in the
+    # outer exception, with the truncated chunk's bytes in the direct cause.
+    partial = error.partial
+    if isinstance(error.__cause__, http.client.IncompleteRead):
+        partial += error.__cause__.partial
+    return partial
 
 
 def strict_json(raw):
@@ -90,6 +120,43 @@ def assert_no_images(value):
                     'Unexpected image bytes or screenshot reference')
 
 
+def assert_observation(result, hwnd, title, *, batch_row=False):
+    assert_no_images(result)
+    observation = result.get('result') if batch_row and isinstance(result, dict) else result
+    window = observation.get('window') if isinstance(observation, dict) else None
+    require(isinstance(window, dict) and window.get('hwnd') == str(hwnd) and window.get('title') == title,
+            'Observation lacked the owned scratch HWND or title')
+    elements = observation.get('elements')
+    require(isinstance(elements, list) and all(isinstance(element, dict) for element in elements)
+            and all(any(element.get('name') == label for element in elements)
+                    for label in (SCRATCH_BUTTON, SCRATCH_LABEL)),
+            'Observation lacked the live scratch UIA button or label')
+    provenance = observation.get('provenance')
+    require(isinstance(provenance, dict) and provenance.keys() == {'engine', 'fresh'}
+            and provenance['engine'] == 'rust-uia' and provenance['fresh'] is True,
+            'Observation lacked fresh Rust UIA provenance')
+    require(not any(item.get('ok') is False or item.get('ocrFallbackFired')
+                    or item.get('uiaError') for item in objects(result)), 'Observation reported a UIA failure')
+
+
+def assert_batch(result, steps, hwnd, title):
+    assert_no_images(result)
+    n = len(steps)
+    require(n > 0 and isinstance(result, dict)
+            and all(type(result.get(key)) is int and result[key] == n
+                    for key in ('steps_total', 'steps_completed'))
+            and isinstance(result.get('results'), list) and len(result['results']) == n,
+            'Live batch did not complete all steps')
+    rows = result['results']
+    for i, (row, step) in enumerate(zip(rows, steps, strict=True)):
+        require(isinstance(row, dict) and type(row.get('step')) is int and row['step'] == i
+                and row.get('ok') is True and row.get('isError', False) is False and row.get('tool') == step['tool'],
+                'Live batch did not report successful ordered results')
+    require(steps[-1]['tool'] == 'screenshot' and steps[-1]['params'].get('hwnd') == str(hwnd),
+            'Expected a final screenshot step for the owned scratch target')
+    assert_observation(rows[-1], hwnd, title, batch_row=True)
+
+
 def child_env(data_path):
     # Don't inherit arbitrary configuration, credentials, Python hooks, or a caller's vault path.
     allowed = {'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATH', 'PATHEXT',
@@ -103,79 +170,254 @@ def child_env(data_path):
     return env
 
 
-def run_stage1(suite):
-    # Keep the seven cases alive after unittest clears its suite. Only a
-    # complete, ordered run may produce the numeric stdout receipt.
-    cases = list(suite)
-    from stage2_receipts import TimedResult
+_stage1_observer = ContextVar('stage1_observer', default=None)
 
-    with redirect_stdout(sys.stderr):
-        result = unittest.TextTestRunner(verbosity=2, resultclass=TimedResult).run(suite)
+
+def emit_stage1_observation(observation):
+    observer = _stage1_observer.get()
+    if observer is not None:
+        observer(observation)
+
+
+def run_stage1(suite, *, stream=False):
+    cases = list(suite)
+    from stage2_receipts import RECEIPT_ENV, UNVERIFIED, TimedResult, record
+
+    require(len(cases) == 7
+            and all(case._testMethodName.startswith(f'test_T{i}_') for i, case in enumerate(cases, 1)),
+            'Unexpected Stage 1 test selection')
+    output = io.StringIO()
+    protocol = sys.stdout
+    streamed = [[] for _ in cases]
+    matches = [0] * len(cases)
+    durable = stream and bool(os.environ.get(RECEIPT_ENV))
+    indices = {id(case): i for i, case in enumerate(cases)}
+
+    class StreamingResult(TimedResult):
+        def startTest(self, test):
+            super().startTest(test)
+            i = indices[id(test)]
+
+            def observe(item):
+                size, label, boundary = WireMeter.stage1_item(item, matches[i])
+                ordinal = len(streamed[i]) + 1
+                if durable:
+                    # Persist the frame before writing to the parent pipe. The
+                    # enclosing phase job can kill both sides of that pipe.
+                    case = f'T{i + 1}'
+                    record('t14_http_oversize' if size > 8000 else 't14_http_observation',
+                           case=case, transport='loopback-http', observation=ordinal, wire_B=size,
+                           correlation=f'T14 {case} request={label}' if label is not None else UNVERIFIED,
+                           response_boundary='complete' if boundary else UNVERIFIED)
+                if label is not None:
+                    matches[i] += 1
+                streamed[i].append(item)
+                print(json.dumps([i + 1, ordinal, item]), file=protocol, flush=True)
+
+            self.observer_token = _stage1_observer.set(observe)
+
+        def stopTest(self, test):
+            _stage1_observer.reset(self.observer_token)
+            super().stopTest(test)
+
+    with redirect_stdout(output), redirect_stderr(output):
+        result = unittest.TextTestRunner(verbosity=2, resultclass=StreamingResult if stream else TimedResult).run(suite)
+    diagnostic_bytes = output.getvalue().encode('utf-8', errors='backslashreplace')
+    require(not any(value in diagnostic_bytes for value in SECRET_BYTES),
+            'Plaintext canary in Stage 1 diagnostic output')
+    clients = [getattr(case, 'client', None) for case in cases]
+    sizes = [getattr(client, 'response_observations', client.response_sizes) if client is not None else []
+             for client in clients]
     if (result.testsRun != 7 or not result.wasSuccessful() or result.skipped or result.expectedFailures
-            or any(not case._testMethodName.startswith(f'test_T{i}_') for i, case in enumerate(cases, 1))):
+            or not all(client is not None and getattr(client, 'request_labels', client.sequence)
+                        == getattr(client, 'matched_responses', len(client.response_sizes)) for client in clients)):
+        if not stream:
+            print(STAGE1_PARTIAL_PREFIX + json.dumps(sizes), file=sys.stderr, flush=True)
         raise SystemExit(1)
-    print(json.dumps([[case.client.sequence, case.client.response_sizes] for case in cases]))
+    if stream:
+        require(streamed == sizes, 'Stage 1 measurements did not reach the receipt stream')
+        print('"complete"', file=protocol, flush=True)
+    else:
+        print(json.dumps(sizes), flush=True)
 
 
 class WireMeter:
     """Only numbers and harness-selected operation labels, never response content."""
 
-    def __init__(self, label):
+    def __init__(self, label, *, inert=False):
         self.label = label
-        self.received = self.text_chars = self.responses = 0
+        self.inert = inert
+        self.received = self.text_chars = self.responses = self.local_bytes = 0
         self.steady = False
+        self._request_labels = 0
 
-    def stage1(self, raw):
-        # Every non-notification request must have exactly one response.
-        # T1 may paginate; T5 only initializes; T7 is a local scan.
+    def correlation(self):
+        self._request_labels += 1
+        prefix = 'inert-' if self.inert else ''
+        return f'{prefix}{self.label}-stdio-request-{self._request_labels:02d}'
+
+    def stage1_stream(self, raw, *, exited_successfully, observations_persisted=False):
+        """Accept complete sanitized frames before a timeout or protocol error exactly once."""
+        rows = [[] for _ in range(7)]
+        matched = [0] * len(rows)
+        last_case = 0
+        complete = False
+        valid = False
+        try:
+            lines = raw.split(b'\n')
+            for line in lines[:-1]:
+                frame = strict_json(line)
+                require(not complete, 'Unexpected data after Stage 1 completion')
+                if frame == 'complete':
+                    complete = True
+                    continue
+                require(type(frame) is list and len(frame) == 3, 'Invalid Stage 1 receipt frame')
+                case, ordinal, item = frame
+                require(type(case) is int and max(1, last_case) <= case <= 7
+                        and type(ordinal) is int and ordinal == len(rows[case - 1]) + 1,
+                        'Invalid Stage 1 receipt sequence')
+                size, label, boundary = self.stage1_item(item, matched[case - 1])
+                if label is not None:
+                    matched[case - 1] += 1
+                rows[case - 1].append([size, label] if boundary else [size, label, False])
+                last_case = case
+            valid = lines[-1] == b''
+        except (AuditFailure, ValueError, RecursionError):
+            pass
+        passed = exited_successfully and complete and valid
+        if passed and (not self.stage1_counts_valid(matched)
+                       or any(len(item) == 3 for row in rows for item in row)):
+            passed = False
+        self.stage1(json.dumps(rows), passed=passed, observations_persisted=observations_persisted)
+        require(not exited_successfully or passed, 'Stage 1 completion unverified')
+
+    @staticmethod
+    def stage1_item(item, seen):
+        invalid = 'Missing or invalid Stage 1 response measurements'
+        require(type(item) is list and (len(item) == 2 or len(item) == 3 and item[2] is False), invalid)
+        size, label = item[:2]
+        boundary = len(item) == 2
+        require(type(size) is int and (size > 0 or size == 0 and boundary and label is None), invalid)
+        require(label is None or boundary and type(label) is int and label == seen + 1, invalid)
+        return size, label, boundary
+
+    @staticmethod
+    def stage1_counts_valid(counts):
+        return counts[0] >= 2 and counts[1:] == [2, 2, 2, 1, 3, 0]
+
+    def stage1(self, raw, *, passed=True, observations_persisted=False):
+        from stage2_receipts import UNVERIFIED, record
+
         invalid = 'Missing or invalid Stage 1 response measurements'
         try:
             rows = strict_json(raw)
         except (ValueError, RecursionError):
             raise AuditFailure(invalid) from None
         require(type(rows) is list and len(rows) == 7, invalid)
-        for i, (row, expected) in enumerate(zip(rows, (2, 2, 2, 2, 1, 3, 0)), 1):
-            require(type(row) is list and len(row) == 2, invalid)
-            count, sizes = row
-            require(type(count) is int and (count >= expected if i == 1 else count == expected)
-                    and type(sizes) is list and len(sizes) == count
-                    and all(type(size) is int and size > 0 for size in sizes), invalid)
-        for i, (count, sizes) in enumerate(rows, 1):
-            print(f'T14 T{i} responses={count} over_8000={sum(n > 8000 for n in sizes)}', flush=True)
-            for j, size in enumerate(sizes, 1):
-                flag = ' FLAG: MCP response exceeds 8000 bytes' if size > 8000 else ''
-                print(f'T14 T{i} response={j} wire_B={size}{flag}', flush=True)
+        observations = []
+        counts = []
+        for row in rows:
+            require(type(row) is list, invalid)
+            seen = 0
+            numeric = all(type(item) is int for item in row)
+            items = []
+            for item in row:
+                # Older offline probe fixtures send sizes only, without a match.
+                if numeric:
+                    require(item > 0, invalid)
+                    size, label, boundary = item, None, True
+                else:
+                    size, label, boundary = self.stage1_item(item, seen)
+                    if label is not None:
+                        seen += 1
+                items.append((size, label, boundary))
+            counts.append(len(items) if numeric else seen)
+            observations.append(items)
+        if passed:
+            require(self.stage1_counts_valid(counts), invalid)
+
+        print('T14 loopback HTTP: wire_B is the JSON body or SSE event, not local output', flush=True)
+        for i, items in enumerate(observations, 1):
+            case = f'T{i}'
+            sizes = [size for size, _, _ in items]
+            boundaries = ['complete' if boundary else UNVERIFIED for _, _, boundary in items]
+            correlations = [f'T14 {case} request={label}' if label is not None else UNVERIFIED
+                            for _, label, _ in items]
+            if passed:
+                fields = (dict(observation_count=len(items)) if observations_persisted else
+                          dict(response_sizes_B=sizes, correlations=correlations, response_boundaries=boundaries))
+                record('t14_http', case=case, transport='loopback-http', **fields)
+                print(f'T14 {case} responses={len(items)} over_8000={sum(n > 8000 for n in sizes)}', flush=True)
+            else:
+                fields = (dict(validated_observation_count=len(items)) if observations_persisted else
+                          dict(observed_sizes_B=sizes, correlations=correlations, response_boundaries=boundaries))
+                record('t14_http_partial', case=case, transport='loopback-http', completion=UNVERIFIED,
+                       missing_observations=UNVERIFIED, **fields)
+            for j, (size, correlation, boundary) in enumerate(zip(sizes, correlations, boundaries), 1):
+                if size > 8000 and not observations_persisted:
+                    record('t14_http_oversize', case=case, correlation=correlation, transport='loopback-http',
+                           wire_B=size, response_boundary=boundary)
+                suffix = ' FLAG: MCP response exceeds 8000 bytes' if size > 8000 else ''
+                subject = f'response={j}' if boundary != UNVERIFIED else f'observation={j} boundary={UNVERIFIED}'
+                print(f'T14 {case} {subject} wire_B={size}{suffix}', flush=True)
 
     def count(self, raw, encoded=0, *, local=False):
-        if len(raw) > 8000 and not local:
-            print(f'FLAG: MCP response exceeds 8000 bytes: {len(raw)} B', flush=True)
-        self.received += len(raw)
+        if local:
+            self.local_bytes += len(raw)
+            return
+        self.observe_bytes(len(raw))
+        self.flag_bytes(len(raw))
+        return self.count_text(raw, encoded)
+
+    def observe_bytes(self, size):
+        self.received += size
+
+    def flag_bytes(self, size, correlation='unverified'):
+        if size > 8000:
+            from stage2_receipts import record
+
+            record('stdio_oversize', case=self.label, correlation=correlation, wire_B=size,
+                   source='inert' if self.inert else 'live')
+            print(f'FLAG: MCP response exceeds 8000 bytes: {size} B', flush=True)
+
+    def count_text(self, raw, encoded=0):
         chars = len(raw.decode('utf-8', errors='replace')) - encoded
         self.text_chars += chars
         return (chars + 3) // 4
 
-    def response(self, line, frame, operation, elapsed):
+    def response(self, line, frame, operation, elapsed, *, correlation, accounted=False):
+        if not accounted:
+            self.observe_bytes(len(line))
+            self.flag_bytes(len(line), correlation)
         encoded = png = 0
-        for block in frame.get('result', {}).get('content', []):
-            if block.get('type') == 'image':
-                data = block['data']
-                require(block.get('mimeType') == 'image/png' and data.encode('ascii') in line,
-                        'Expected unescaped inline PNG data')
-                encoded += len(data)
-                png += len(base64.b64decode(data, validate=True))
-        estimate = self.count(line, encoded)
+        try:
+            for block in frame.get('result', {}).get('content', []):
+                if block.get('type') == 'image':
+                    data = block['data']
+                    require(block.get('mimeType') == 'image/png' and data.encode('ascii') in line,
+                            'Expected unescaped inline PNG data')
+                    encoded += len(data)
+                    png += len(base64.b64decode(data, validate=True))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise AuditFailure('Invalid MCP image or content payload') from None
+        estimate = self.count_text(line, encoded)
         self.responses += 1
         if self.label == 'T10':
-            print(f'T10 response={self.responses} id={frame["id"]} wire_B={len(line)} '
-                  f'non_image_B={len(line) - encoded} est_text_tokens={estimate} '
-                  f'base64_B={encoded} raw_png_B={png} base64_overhead_B={encoded - png}', flush=True)
+            from stage2_receipts import record
+
+            metrics = dict(wire_B=len(line), non_image_B=len(line) - encoded, est_text_tokens=estimate,
+                           base64_B=encoded, raw_png_B=png, base64_overhead_B=encoded - png)
+            record('t10_wire', correlation=correlation, source='inert' if self.inert else 'live',
+                   wire_ms=round(elapsed * 1000, 2), **metrics)
+            summary = ' '.join(f'{name}={value}' for name, value in metrics.items())
+            print(f'T10 response={self.responses} correlation={correlation} {summary}', flush=True)
         elif operation and (self.label == 'T9' or self.label == 'T13' and self.steady):
-            print(f'{self.label} {operation} wire_ms={elapsed * 1000:.2f} '
+            print(f'{self.label} {operation} correlation={correlation} wire_ms={elapsed * 1000:.2f} '
                   f'wire_B={len(line)} est_text_tokens={estimate}', flush=True)
             if self.label == 'T13' and operation in ('desktop_observe', 'desktop_batch'):
                 from stage2_receipts import record
 
-                record('t13_wire', tool=operation, response_id=frame['id'],
+                record('t13_wire', tool=operation, correlation=correlation,
                        wire_ms=round(elapsed * 1000, 2), wire_B=len(line), est_text_tokens=estimate)
 
 
@@ -209,7 +451,7 @@ class Stdio:
                         or any(value in raw.lower() for value in self.private_path_bytes)):
                     self.leaked.set()
                 if wire:
-                    self.replies.put((raw, arrived) if not self.leaked.is_set() else None)
+                    self.replies.put((raw if not self.leaked.is_set() else len(raw), arrived))
                 elif raw.startswith(b'GATE:'):
                     self.marks.put(raw.rstrip(b'\r\n'))
                 elif raw.rstrip(b'\r\n') == b'Rustpilot clipboard cleanup incomplete':
@@ -245,13 +487,14 @@ class Stdio:
                 ids.append(self.requests)
                 frame['id'] = self.requests
                 # The labels come from this harness, never the returned JSON.
-                operations[self.requests] = params['name'] if method == 'tools/call' else None
+                operation = params['name'] if method == 'tools/call' else None
+                operations[self.requests] = (operation, self.meter.correlation())
             lines.append(json.dumps(frame, separators=(',', ':')).encode() + b'\n')
         data = b''.join(lines)
         started = time.perf_counter()
         self.proc.stdin.write(data)
         self.proc.stdin.flush()
-        self.inflight.update({i: (name, started) for i, name in operations.items()})
+        self.inflight.update({i: (name, label, started) for i, (name, label) in operations.items()})
         return ids
 
     def receive(self, ids):
@@ -262,30 +505,48 @@ class Stdio:
                 received = self.replies.get(timeout=max(0, deadline - time.monotonic()))
             except Empty:
                 raise AuditFailure('Timed out waiting for the aggregator') from None
-            require(not self.leaked.is_set(), 'Protected fixture data appeared on a subprocess stream')
-            require(received is not None, 'Aggregator closed stdout before replying')
+            if received is None:
+                require(not self.leaked.is_set(), 'Protected fixture data appeared on a subprocess stream')
+                raise AuditFailure('Aggregator closed stdout before replying')
             line, arrived = received
-            frame = strict_json(line)
-            require(isinstance(frame, dict) and frame.get('jsonrpc') == '2.0', 'Invalid MCP frame')
-            require(not any(secret in node for node in walk(frame) if isinstance(node, str)
-                            for secret in WIRE_CANARIES), 'Plaintext secret appeared in decoded MCP content')
-            if 'id' not in frame:
-                require('method' in frame, 'Invalid unsolicited MCP frame')
-                self.meter.count(line)
-                continue
-            ident = frame['id']
-            require(type(ident) is int and ident in pending and ('result' in frame) != ('error' in frame),
-                    'Invalid or unexpected MCP response ID')
-            operation, started = self.inflight.pop(ident)
-            self.meter.response(line, frame, operation, arrived - started)
+            size = line if type(line) is int else len(line)
+            self.meter.observe_bytes(size)
+            correlation = 'unverified'
+            try:
+                require(not self.leaked.is_set(), 'Protected fixture data appeared on a subprocess stream')
+                try:
+                    frame = strict_json(line)
+                except (ValueError, RecursionError):
+                    raise AuditFailure('Invalid MCP frame') from None
+                require(isinstance(frame, dict) and frame.get('jsonrpc') == '2.0', 'Invalid MCP frame')
+                require(not any(secret in node for node in walk(frame) if isinstance(node, str)
+                                for secret in WIRE_CANARIES), 'Plaintext secret appeared in decoded MCP content')
+                require(not any('screenshot://by-ref/' in node.casefold()
+                                for node in walk(frame) if isinstance(node, str)),
+                        'Stage 2 reply contained a capture cache reference')
+                if 'id' not in frame:
+                    require('method' in frame, 'Invalid unsolicited MCP frame')
+                    self.meter.count_text(line)
+                    continue
+                ident = frame['id']
+                require(type(ident) is int and ident in pending and ('result' in frame) != ('error' in frame),
+                        'Invalid or unexpected MCP response ID')
+                operation, correlation, started = self.inflight.pop(ident)
+            finally:
+                self.meter.flag_bytes(size, correlation)
+            self.meter.response(line, frame, operation, arrived - started, correlation=correlation, accounted=True)
             self.order += 1
-            replies[ident] = (frame, self.order)
+            replies[ident] = (frame, self.order, correlation)
             pending.remove(ident)
         return replies
 
     def request(self, method, params):
+        return self.request_with_correlation(method, params)[0]
+
+    def request_with_correlation(self, method, params):
         ident, = self.send_many([(method, params)])
-        return self.receive([ident])[ident][0]
+        frame, _, correlation = self.receive([ident])[ident]
+        return frame, correlation
 
     def initialize(self):
         info = self.request('initialize', {'protocolVersion': '2025-11-25', 'capabilities': {},
@@ -470,9 +731,17 @@ def threaded_clipboard_hold():
                 'Separate fixture thread could not cleanly release its clipboard lock')
 
 
+def clipboard_format_count():
+    with clipboard_open():
+        count_formats = ctypes.WinDLL('user32', use_last_error=True).CountClipboardFormats
+        ctypes.set_last_error(0)
+        count = count_formats()
+        require(count > 0 or count == 0 and not ctypes.get_last_error(), 'Clipboard format count unverified')
+        return count
+
+
 def clipboard_empty():
-    with clipboard_open() as api:
-        return api.CountClipboardFormats() == 0
+    return clipboard_format_count() == 0
 
 
 def contended_replacement_format(*, publish=False):

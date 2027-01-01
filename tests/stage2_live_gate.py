@@ -7,8 +7,8 @@ import subprocess
 import sys
 import time
 
-from stage2_live_support import child_env, clipboard_empty, require
-from stage2_receipts import RECEIPT_ENV, event_window, listeners, record
+from stage2_live_support import AuditFailure, child_env, clipboard_format_count, require, safe_test_error
+from stage2_receipts import RECEIPT_ENV, UNVERIFIED, event_window, listeners, record, utc_now
 from stage2_owned_job import owned_job
 from test_stage1_desktop_touch import ROOT, SYSTEM32
 
@@ -37,6 +37,7 @@ def processes():
 
 def phase(name, count, env, deadline, **mode):
     start = time.monotonic()
+    utc_start = utc_now()
     remaining = deadline - start
     require(remaining > 0, 'Gate time budget exhausted')
     path = Path(env[RECEIPT_ENV])
@@ -60,10 +61,11 @@ def phase(name, count, env, deadline, **mode):
                 time.sleep(.1)
         finally:
             if child.poll() is None:
-                record('interrupted', phase=name)
+                record('interrupted', phase=name, utc_start=utc_start, utc_end=utc_now())
                 # Exiting owned_job closes the watchdog's non-inherited Job handle.
                 # That also terminates the lab tree if Python never reaches finally.
-    record('phase_end', phase=name, exit=child.returncode, wall_ms=round(1000 * (time.monotonic() - start)))
+    record('phase_end', phase=name, exit=child.returncode, utc_start=utc_start, utc_end=utc_now(),
+           wall_ms=round(1000 * (time.monotonic() - start)))
     require(child.returncode == 0, 'Gate phase failed')
 
 
@@ -75,12 +77,20 @@ def main():
     receipt_dir = Path(tempfile.mkdtemp(prefix='rp-stage2-receipt-'))
     receipt = receipt_dir / 'timings.jsonl'
     os.environ[RECEIPT_ENV] = str(receipt)
-    print(f'Timing receipt: {receipt}', flush=True)
-    record('gate_start')
-    require(not listeners(PORTS), 'Gate port conflict; no test started')
+    print('Runtime timing ledger created in the private temporary directory; not a reviewer summary', flush=True)
+    record('gate_start', utc_start=utc_now(), revision=UNVERIFIED, python=sys.version.split()[0],
+           command='stage2-local-gate')
+    try:
+        addresses = listeners(PORTS)
+    except (AuditFailure, OSError, subprocess.SubprocessError):
+        record('preflight', listener_count=UNVERIFIED, listener_addresses=UNVERIFIED,
+               clipboard_formats=UNVERIFIED)
+        raise AuditFailure('Preflight listener sample unverified; no test started') from None
+    require(not addresses, 'Gate port conflict; no test started')
     baseline = processes()
     require(not any(name == 'notepad.exe' for name, _ in baseline), 'Close existing Notepad before the gate')
-    require(clipboard_empty(), 'Clipboard must be empty before the gate; no clipboard changes made')
+    require(clipboard_format_count() == 0, 'Clipboard must be empty before the gate; no clipboard changes made')
+    record('preflight', listener_count=0, listener_addresses=[], clipboard_formats=0)
     directory = None
     with event_window('Gate'):
         try:
@@ -94,15 +104,50 @@ def main():
                       1, env, deadline, RUSTPILOT_BOUNDARY_REAL='1')
                 phase('test_stage2_aggregator', 7, env, deadline, RUSTPILOT_STAGE2_LIVE='1')
         finally:
-            children = len(processes() - baseline)
-            ports = len(listeners(PORTS))
-            empty = clipboard_empty()
-            removed = directory is not None and not Path(directory).exists()
-            record('teardown', children=children, listeners=ports, clipboard_empty=empty, fixture_removed=removed)
-            print(f'Teardown: new process count={children} listener count={ports} '
-                  f'clipboard_empty={int(empty)} fixture_removed={int(removed)}', flush=True)
-            require(not children and not ports and empty and removed, 'Live gate teardown not clean')
+            teardown = {
+                'sampled_process_roles': UNVERIFIED, 'listener_count': UNVERIFIED,
+                'listener_addresses': UNVERIFIED, 'clipboard_formats': UNVERIFIED,
+                'fixture_removed': UNVERIFIED, 'owned_windows': UNVERIFIED,
+            }
+            try:
+                current = processes() - baseline
+            except (OSError, subprocess.SubprocessError):
+                pass
+            else:
+                teardown['sampled_process_roles'] = {role: sum(name == role for name, _ in current) for role in ROLES}
+            try:
+                addresses = listeners(PORTS)
+            except (AuditFailure, OSError, subprocess.SubprocessError):
+                pass
+            else:
+                teardown['listener_count'] = len(addresses)
+                approved = {f'{host}:{port}' for host in ('127.0.0.1', '[::1]') for port in PORTS}
+                teardown['listener_addresses'] = [address if address in approved else UNVERIFIED
+                                                 for address in addresses]
+            try:
+                teardown['clipboard_formats'] = clipboard_format_count()
+            except (AuditFailure, OSError, AttributeError):
+                pass
+            if directory is not None:
+                try:
+                    Path(directory).stat()
+                except FileNotFoundError:
+                    teardown['fixture_removed'] = True
+                except OSError:
+                    pass
+                else:
+                    teardown['fixture_removed'] = False
+            record('teardown', utc_end=utc_now(), **teardown)
+            print('Teardown: ' + json.dumps(teardown, separators=(',', ':')), flush=True)
+            sampled = teardown['sampled_process_roles']
+            require(isinstance(sampled, dict) and not any(sampled.values()) and teardown['listener_count'] == 0
+                    and teardown['clipboard_formats'] == 0 and teardown['fixture_removed'] is True,
+                    'Live gate teardown unverified or not clean')
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except Exception:
+        _, failure, _ = safe_test_error(sys.exc_info())
+        sys.exit(str(failure))

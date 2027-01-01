@@ -26,7 +26,7 @@ class Gate(BoundaryFixture):
         (self.release / 'dist/engine/native-engine.js').write_text(
             "import {appendFileSync} from 'node:fs';\n" + native, encoding='utf-8')
         (self.release / 'dist/index.js').write_text(BACKEND, encoding='utf-8')
-        self.meter = WireMeter('T10')
+        self.meter = WireMeter('T10', inert=True)
 
     @contextmanager
     def process(self, scenario):
@@ -48,7 +48,7 @@ class Gate(BoundaryFixture):
 
     def test_both_orders_and_disposable_png(self):
         with self.process('race') as client:
-            data, steps = exercise_gate(client, 41, clear_clipboard=False)
+            data, steps, _, _ = exercise_gate(client, 41, clear_clipboard=False)
             self.assertEqual((data['steps_total'], data['steps_completed']), (2, 2))
             for index, (row, step) in enumerate(zip(data['results'], steps, strict=True)):
                 self.assertEqual((row['step'], row['tool'], row['ok']), (index, step['tool'], True))
@@ -73,8 +73,8 @@ class Gate(BoundaryFixture):
             # enter must not dispatch after loss of the first acknowledgement.
             steps = [steps_for(n)[-1] for n in (71, 72)]
             enter = tool('blind_mode_enter', reason=REASON)
-            batch, waiting = race_pair(client, tool('desktop_batch', steps=steps), enter,
-                                       'acquired-batch', 'write-native')
+            (batch, _), (waiting, _) = race_pair(client, tool('desktop_batch', steps=steps), enter,
+                                                 'acquired-batch', 'write-native')
             client.expect_marks('matched', 'timeout', 'leaving-batch-uncertain',
                                 'acquired-enter', 'leaving-enter-uncertain')
             for frame in (batch, waiting, client.request(*tool('desktop_observe', hwnd='73')),
@@ -104,7 +104,7 @@ class Gate(BoundaryFixture):
 
 class Measurements(unittest.TestCase):
     def test_png_accounting_is_independent_of_payload_and_never_prints_content(self):
-        meter = WireMeter('T10')
+        meter = WireMeter('T10', inert=True)
         evidence = io.StringIO()
         with redirect_stdout(evidence):
             for n in (3, 6001):
@@ -112,7 +112,7 @@ class Measurements(unittest.TestCase):
                 frame = {'id': 1, 'result': {'content': [
                     {'type': 'image', 'mimeType': 'image/png', 'data': encoded}], 'title': 'omit-ø'}}
                 raw = json.dumps(frame, ensure_ascii=False).encode() + b'\r\n'
-                meter.response(raw, frame, 'desktop_observe', 0)
+                meter.response(raw, frame, 'desktop_observe', 0, correlation=meter.correlation())
                 expected = len(raw) - len(encoded)
                 self.assertIn(f'wire_B={len(raw)} non_image_B={expected} est_text_tokens={(expected - 1 + 3) // 4} '
                               f'base64_B={len(encoded)} raw_png_B={n} base64_overhead_B={len(encoded) - n}',
@@ -127,12 +127,12 @@ class Measurements(unittest.TestCase):
         with redirect_stdout(output):
             for label in ('T9', 'T13'):
                 meter = WireMeter(label)
-                meter.response(b'{}', {}, None, 3)  # initialization
-                meter.response(b'{}', {}, 'first', 1)
+                meter.response(b'{}', {}, None, 3, correlation=meter.correlation())  # initialization
+                meter.response(b'{}', {}, 'first', 1, correlation=meter.correlation())
                 meter.steady = True
-                meter.response(b'{}', {}, 'second', .125)
+                meter.response(b'{}', {}, 'second', .125, correlation=meter.correlation())
         self.assertEqual(output.getvalue().splitlines(), [
-            'T9 first wire_ms=1000.00 wire_B=2 est_text_tokens=1',
-            'T9 second wire_ms=125.00 wire_B=2 est_text_tokens=1',
-            'T13 second wire_ms=125.00 wire_B=2 est_text_tokens=1',
+            'T9 first correlation=T9-stdio-request-02 wire_ms=1000.00 wire_B=2 est_text_tokens=1',
+            'T9 second correlation=T9-stdio-request-03 wire_ms=125.00 wire_B=2 est_text_tokens=1',
+            'T13 second correlation=T13-stdio-request-03 wire_ms=125.00 wire_B=2 est_text_tokens=1',
         ])

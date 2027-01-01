@@ -1,6 +1,7 @@
 """Opt-in live checks (%RUSTPILOT_STAGE1_LIVE%=1); never persist UI content."""
 import base64
 import ctypes
+import http.client
 import json
 import math
 from pathlib import Path
@@ -17,7 +18,7 @@ from contextlib import contextmanager
 from ctypes import wintypes
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts.mcp_probe import Client, MANIFEST, ROOT
+from scripts.mcp_probe import Client as ProbeClient, MANIFEST, ROOT
 
 
 SYSTEM32 = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
@@ -25,6 +26,144 @@ POWERSHELL = str(SYSTEM32 / 'WindowsPowerShell/v1.0/powershell.exe')
 SCRATCH_BUTTON = 'Stage one UIA button'
 SCRATCH_LABEL = 'Stage one scratch editor'
 WM_CLOSE, WM_GETTEXT = 0x0010, 0x000D
+
+
+class Client(ProbeClient):
+    """Stage 1 probe with private, independently labelled HTTP observations."""
+
+    def __init__(self):
+        super().__init__()
+        self.request_labels = 0
+        self.response_observations = []
+        self.matched_responses = 0
+
+    def _response(self, size, label=None, *, complete=True):
+        from stage2_live_support import emit_stage1_observation
+
+        item = [size, label] if complete else [size, None, False]
+        self.response_observations.append(item)
+        emit_stage1_observation(item)
+        super()._response(size)
+
+    def _observe(self, size, parse, label):
+        from stage2_live_support import strict_json
+
+        matched = None
+        try:
+            reply = strict_json(parse())
+            if (isinstance(reply, dict) and reply.get('jsonrpc') == '2.0'
+                    and type(reply.get('id')) is int and reply['id'] == self.sequence
+                    and ('result' in reply) != ('error' in reply)):
+                matched = label
+                self.matched_responses += 1
+            return reply, matched is not None
+        finally:
+            self._response(size, matched)
+
+    def _read_body(self, response):
+        from stage2_live_support import http_partial_bytes
+
+        try:
+            return response.read()
+        except http.client.IncompleteRead as error:
+            size = len(http_partial_bytes(error))
+            self.size += size
+            if size:
+                self._response(size, complete=False)
+            raise RuntimeError('Stage 1 HTTP response unverified') from None
+
+    def request(self, method, params, *, notification=False):
+        message = {'jsonrpc': '2.0', 'method': method, 'params': params}
+        if not notification:
+            self.sequence += 1
+            self.request_labels += 1
+            message['id'] = self.sequence
+        conn = http.client.HTTPConnection('127.0.0.1', 23847, timeout=30)
+        try:
+            conn.request('POST', '/mcp', json.dumps(message), self.headers)
+            with conn.getresponse() as response:
+                if notification or response.status != 200:
+                    raw = self._read_body(response)
+                    if raw:
+                        self._response(len(raw))
+                    if notification and response.status == 202 and not raw:
+                        return
+                    raise RuntimeError('Unexpected Stage 1 HTTP status or notification response')
+                session = response.getheader('Mcp-Session-Id')
+                if method == 'initialize' and session:
+                    self.headers['Mcp-Session-Id'] = session
+                kind = response.headers.get_content_type()
+                if kind == 'text/event-stream':
+                    reply, matched = self._event(response)
+                else:
+                    raw = self._read_body(response)
+                    if kind != 'application/json':
+                        self._response(len(raw))
+                        raise RuntimeError('Unexpected MCP media type')
+                    reply, matched = self._observe(len(raw), lambda: self._count(raw), self.request_labels)
+                if not matched or 'error' in reply:
+                    raise RuntimeError('Invalid or error Stage 1 RPC response')
+                return reply['result']
+        except (http.client.HTTPException, ValueError, RecursionError):
+            raise RuntimeError('Stage 1 HTTP response unverified') from None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _event_lines(response):
+        if getattr(response, 'chunked', False) is not True:
+            yield from response
+            return
+        # HTTPResponse's chunked readline can lose a line prefix if a read
+        # fails mid-line. Retain each byte block read before the failure.
+        pending = bytearray()
+        try:
+            while (block := response.read1(8192)):
+                *lines, tail = block.split(b'\n')
+                for line in lines:
+                    pending.extend(line)
+                    yield bytes(pending) + b'\n'
+                    pending.clear()
+                pending.extend(tail)
+        except http.client.IncompleteRead:
+            if pending:
+                yield bytes(pending)
+            raise
+        if pending:
+            yield bytes(pending)
+
+    def _event(self, response):
+        from stage2_live_support import http_partial_bytes
+
+        data = []
+        size = 0
+        try:
+            for raw in self._event_lines(response):
+                size += len(raw)
+                self.size += len(raw)
+                self.chars += len(raw.decode('utf-8', errors='replace'))
+                line = raw.rstrip(b'\r\n')
+                if line.startswith(b'data:'):
+                    data.append(line[5:].removeprefix(b' '))
+                if raw in (b'\n', b'\r\n'):
+                    event_size, size = size, 0
+                    if data:
+                        body = b'\n'.join(data)
+                        reply, matched = self._observe(event_size, lambda: body, self.request_labels)
+                        if matched:
+                            return reply, True
+                        if not isinstance(reply, dict) or reply.get('id') == self.sequence:
+                            raise RuntimeError('Invalid Stage 1 RPC response event')
+                    data.clear()
+        except http.client.IncompleteRead as error:
+            partial_size = len(http_partial_bytes(error))
+            size += partial_size
+            self.size += partial_size
+            raise RuntimeError('Stage 1 HTTP response unverified') from None
+        finally:
+            if size:
+                self._response(size, complete=False)
+        raise RuntimeError('Missing MCP response event')
 
 
 def user32():
@@ -149,7 +288,14 @@ class Live(unittest.TestCase):
             self.ms = (time.perf_counter() - start) * 1000
             self.bytes = self.client.size - size
             count = self.client.chars - chars
-            print(f'{label}: {self.ms:.2f} ms, {self.bytes} B, {count} chars, ~{math.ceil(count / 4)} tokens', flush=True)
+            tokens = math.ceil(count / 4)
+            source = {'T5': 'local-native-verdict', 'T7': 'local-scan-output'}.get(label, 'loopback-http-read')
+            if 'RUSTPILOT_GATE_RECEIPT' in os.environ:
+                from stage2_receipts import record
+
+                record('t14_measure', case=label, source=source, wall_ms=round(self.ms, 2),
+                       bytes_read=self.bytes, chars=count, est_text_tokens=tokens)
+            print(f'{label}: {self.ms:.2f} ms, {self.bytes} B {source}, {count} chars, ~{tokens} tokens', flush=True)
 
     def test_T1_manifest(self):
         with self.measure('T1'):
@@ -200,18 +346,15 @@ class Live(unittest.TestCase):
             ok = result.get('ok')
             actual = result.get('hwnd')
             integrity = result.get('outputIntegrity')
-            # Report only a boolean, bounded decimal HWND and fixed labels;
-            # never print the terminal reply or arbitrary upstream strings.
-            safe_actual = actual if (type(actual) is str and 1 <= len(actual) <= 20
-                                     and actual.isascii() and actual.isdecimal()) else '<missing/invalid>'
+            # The target comparison is evidence; neither handle is.
             safe_integrity = 'ok' if integrity == 'ok' else ('missing' if integrity is None else 'not-ok')
             receipt = (f'ok={ok if type(ok) is bool else "missing/invalid"} '
-                       f'expected_hwnd={hwnd} actual_hwnd={safe_actual} outputIntegrity={safe_integrity}')
+                       f'owned_target_match={actual == str(hwnd)} outputIntegrity={safe_integrity}')
             if getattr(self, 'report_terminal_tuple', False):
                 print(f'T3 {receipt}', flush=True)
             self.assertTrue(ok is True and actual == str(hwnd) and integrity == 'ok',
                             f'Terminal read not intact and scoped to the disposable conhost: {receipt}')
-            self.assertEqual(result['completion']['reason'], 'pattern_matched')
+            self.assertTrue(result['completion']['reason'] == 'pattern_matched', 'Wrong terminal completion reason')
             # Pattern mode returns the terminal buffer (echo and next prompt too).
             # The shell prints a start marker and the real child process status;
             # neither is present verbatim in the echoed command.
@@ -287,4 +430,4 @@ class Live(unittest.TestCase):
             result = subprocess.run([sys.executable, 'scripts/secret_scan.py'], cwd=ROOT, capture_output=True)
             self.client._count(result.stdout + result.stderr)
         self.assertEqual(result.returncode, 0)
-        print(result.stdout.decode().strip())
+        print('T7 repository secret scan passed', flush=True)
