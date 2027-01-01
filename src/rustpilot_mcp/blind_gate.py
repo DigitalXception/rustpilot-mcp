@@ -9,14 +9,33 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from threading import Lock
-from typing import Any
+from time import monotonic_ns
+from typing import Any, NamedTuple
 
 import anyio
+
+from .assist import Assist, Context, Event, Handle, Phase, State
 
 BLIND_MODE_ACTIVE = (
     "All desktop operations are blocked while handling secrets. "
     "Finish vault capture and call blind_mode_exit first."
 )
+OWNER_ASSIST_ACTIVE = "Tools are blocked during private owner assistance."
+_AssistUpdate = tuple[State, Handle | None]
+_OwnerConsent = Callable[[Event, Context, Handle], bool | None]
+
+
+class _AssistStart(NamedTuple):
+    state: State
+    confirmation: Handle | None
+    release_handle: Handle
+
+
+class _OwnerAssist(NamedTuple):
+    context: Context
+    assist: Assist
+    release_handle: Handle
+    owner_consent: _OwnerConsent | None
 
 
 class BlindGate:
@@ -24,6 +43,7 @@ class BlindGate:
         self._lock = Lock()
         self._reason: str | None = None
         self._started_at: str | None = None
+        self._owner_assist: _OwnerAssist | None = None
         self.desktop_uncertain = False
 
     @asynccontextmanager
@@ -38,8 +58,68 @@ class BlindGate:
             self._lock.release()
 
     @property
+    def owner_assist_active(self) -> bool:
+        return self._owner_assist is not None
+
+    @property
     def active(self) -> bool:
-        return self._started_at is not None
+        return self._started_at is not None or self.owner_assist_active
+
+    async def begin_owner_assist(self, context: Context, *, ttl: int,
+                                 clock: Callable[[], int] = monotonic_ns,
+                                 owner_consent: _OwnerConsent | None = None) -> _AssistStart | None:
+        """Acquire before private UI opens.
+
+        The trusted consent check consumes a locally collected decision for the
+        exact event, acquisition context and challenge without prompting or blocking.
+        """
+        async with self.serialized():
+            if self.active or self.desktop_uncertain or type(context) is not Context:
+                return None
+            assist = Assist(context, clock=clock, ttl=ttl)
+            release_handle = Handle()
+            self._owner_assist = _OwnerAssist(context, assist, release_handle, owner_consent)
+            return _AssistStart(assist.state, assist.pending_confirmation, release_handle)
+
+    async def owner_assist_event(self, event: Event, context: Context, *,
+                                 release_handle: Handle | None = None,
+                                 confirmation: Handle | None = None) -> _AssistUpdate | None:
+        """Accept owner reports only for the acquisition that issued the handle."""
+        async with self.serialized():
+            active = self._owner_assist
+            if active is None or release_handle is not active.release_handle:
+                return None
+            assist = active.assist
+            phase = assist.state.phase
+            confirming = ((phase is Phase.CREDENTIAL_CONFIRMATION and event is Event.CONFIRM_ENTRY)
+                          or (phase is Phase.FINAL_CONFIRMATION and event is Event.CONFIRM_CLICK))
+            if confirming and confirmation is not None and confirmation is assist.pending_confirmation:
+                state = assist.apply(Event.CHECK, context)
+                if state.phase is Phase.ABORTED:
+                    return state, None
+                consent = active.owner_consent
+                try:
+                    decision = consent(event, active.context, confirmation) if consent is not None else None
+                except Exception:
+                    decision = None
+                if decision is not True:
+                    event = Event.DENY if decision is False else Event.CANCEL
+                    confirmation = None
+            state = assist.apply(event, context, confirmation=confirmation)
+            return state, assist.pending_confirmation
+
+    async def release_owner_assist(self, context: Context, *, release_handle: Handle | None = None,
+                                   private_ui_closed: bool = False) -> bool:
+        """Require a closure attestation for this acquisition, even if context is reused."""
+        async with self.serialized():
+            if self._owner_assist is None or private_ui_closed is not True:
+                return False
+            active = self._owner_assist
+            if (context is not active.context or release_handle is not active.release_handle
+                    or active.assist.state.phase not in (Phase.COMPLETE, Phase.ABORTED)):
+                return False
+            self._owner_assist = None
+            return True
 
     def status(self) -> dict[str, Any]:
         return {"active": self.active, "reason": self._reason, "started_at": self._started_at}
@@ -51,6 +131,8 @@ class BlindGate:
         return self.status()
 
     def exit(self, clear: Callable[[], bool | None] | None) -> dict[str, Any]:
+        if self.owner_assist_active:
+            raise RuntimeError(OWNER_ASSIST_ACTIVE)
         if clear is not None:
             if clear() is False:
                 raise RuntimeError("Clipboard could not be cleared.")

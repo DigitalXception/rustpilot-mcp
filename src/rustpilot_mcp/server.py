@@ -28,15 +28,16 @@ from pydantic import ValidationError
 from starlette.middleware import Middleware
 from starlette.responses import JSONResponse
 
-from .blind_gate import (BLIND_MODE_ACTIVE, AlreadyRunning, ResultScrubber, ShutdownCleanupFailed,
-                         UnsafeOutput, gate, own_windows_session)
+from .blind_gate import (BLIND_MODE_ACTIVE, OWNER_ASSIST_ACTIVE, AlreadyRunning, ResultScrubber,
+                         ShutdownCleanupFailed, UnsafeOutput, gate, own_windows_session)
 from .desktop_output import project
+from .health import PROBE_PATHS, probe_response
 from .png import MAX_PNG_BYTES, canonical_png, valid_dimensions
+from .store import (ClipboardCleanupPending, EnvRecoveryIncomplete, EnvWriteRolledBack, Vault,
+                    cleanup_clipboard_on_shutdown, clipboard_cleanup_pending)
+from .store import clear_clipboard as _clear_clipboard
 from .upstream import (NATIVE_TOOL, NATIVE_WINDOWS, DesktopClient, DesktopReply, DispatchUncertain, UpstreamError,
                        reserve_legacy_endpoint)
-from .vault import (ClipboardCleanupPending, EnvRecoveryIncomplete, EnvWriteRolledBack, Vault,
-                    clipboard_cleanup_pending)
-from .vault import clear_clipboard as _clear_clipboard
 
 INSTRUCTIONS = (
     "Prefer terminal for commands, batch for predictable actions, and HWND-scoped text observation for UI. "
@@ -94,6 +95,20 @@ def _get_vault() -> Vault:
 
 def _scrubber(*, desktop: bool = False) -> ResultScrubber:
     return ResultScrubber(_get_vault().redact_text, desktop_output=desktop)
+
+
+def _check_redaction() -> None:
+    _scrubber().check()
+
+
+def _redaction_ready() -> bool:
+    """Exercise result scrubbing on dummy data only; do not attest the vault."""
+    dummy = "rustpilot-synthetic-marker"
+    replacement = "[REDACTED]"
+    scrub = ResultScrubber(lambda text: text.replace(dummy, replacement), desktop_output=True)
+    return scrub.encode({"text": f"keep {dummy} visible"}) == (
+        {"text": "keep [REDACTED] visible"}, '{"text":"keep [REDACTED] visible"}',
+    )
 
 
 def _state_result(*, with_status_details: bool = False) -> _Reply:
@@ -218,11 +233,13 @@ def _upstream_result(reply: DesktopReply, tool: str, params: dict) -> _Reply:
 
 async def _desktop(tool: str, params: dict) -> _Reply:
     # All desktop routes also preflight before argument validation at the MCP boundary.
+    if gate.owner_assist_active:
+        raise _Rejected("OWNER_ASSIST_ACTIVE", OWNER_ASSIST_ACTIVE)
     if gate.active:
         raise _Rejected("BLIND_MODE_ACTIVE", BLIND_MODE_ACTIVE)
     if gate.desktop_uncertain:
         raise _quarantined()
-    _scrubber().check()  # Refuse dispatch if the vault cannot scrub its result.
+    _check_redaction()  # Refuse dispatch if the vault cannot scrub its result.
     try:
         with anyio.CancelScope(shield=True):
             raw = await upstream.call(tool, params)
@@ -548,6 +565,8 @@ async def _call_tool(request: types.CallToolRequest) -> types.ServerResult:
     async with gate.serialized():
         name = request.params.name
         try:
+            if gate.owner_assist_active:
+                raise _Rejected("OWNER_ASSIST_ACTIVE", OWNER_ASSIST_ACTIVE)
             if gate.active and (name in _DESKTOP or name not in _TOOLS):
                 raise _Rejected("BLIND_MODE_ACTIVE", BLIND_MODE_ACTIVE)
             tool = _TOOLS.get(name)
@@ -610,7 +629,8 @@ class _LoopbackHTTP:
         hosts = [value for key, value in headers if key == b"host"]
         origins = [value for key, value in headers if key == b"origin"]
         versions = [value for key, value in headers if key == b"mcp-protocol-version"]
-        if scope["path"] != "/mcp":
+        path = scope["path"]
+        if path != "/mcp" and path not in PROBE_PATHS:
             await JSONResponse({"error": "Not found."}, status_code=404)(scope, receive, send)
             return
         peer = scope.get("client")
@@ -624,6 +644,10 @@ class _LoopbackHTTP:
         if len(auth) != 1 or not secrets.compare_digest(auth[0], self.authorization):
             await JSONResponse({"error": "Unauthorized."}, status_code=401,
                                headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
+            return
+        if path in PROBE_PATHS:
+            response = await probe_response(path, scope["method"], gate, upstream, _redaction_ready)
+            await response(scope, receive, send)
             return
         if len(versions) > 1 or versions and versions[0].decode("latin-1") not in SUPPORTED_PROTOCOL_VERSIONS:
             await JSONResponse({"error": "Unsupported protocol version."}, status_code=400)(scope, receive, send)
@@ -687,8 +711,6 @@ def main() -> None:
     logging.disable(sys.maxsize)
     try:
         with own_windows_session(), reserve_legacy_endpoint():
-            from .vault import cleanup_clipboard_on_shutdown
-
             try:
                 anyio.run(_run, args.http, bearer)
             finally:
